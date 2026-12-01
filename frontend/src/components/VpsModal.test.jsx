@@ -39,6 +39,38 @@ it('renders real progress and permits closing without cancelling deployment', as
   expect(vps.request).not.toHaveBeenCalled()
 })
 
+it('names both missing components and submits the ordinary deployment action', async () => {
+  const vps = controller()
+  vps.request.mockResolvedValueOnce({ action: 'restore_components', missing: ['binary', 'service'] }).mockResolvedValueOnce({ id: 'task' })
+  render(<VpsModal vps={vps} />)
+  fireEvent.change(screen.getByLabelText('VPS 管理地址'), { target: { value: '203.0.113.10' } })
+  fireEvent.change(screen.getByLabelText('SSH 认证'), { target: { value: 'local_key' } })
+  fireEvent.click(screen.getByRole('button', { name: '检查环境' }))
+  expect(await screen.findByText(/自动补齐Hysteria2 程序和服务启动文件/)).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: '按检查结果执行' }))
+  await waitFor(() => expect(vps.request).toHaveBeenCalledWith('deployments', expect.objectContaining({ id: '', auth: 'local_key' }), expect.any(AbortSignal)))
+})
+
+it('shows the recovery progress on the original task and a concrete blocker on rollback', () => {
+  const vps = controller()
+  const job = { id: 'old', host: '203.0.113.10', active: true, stage: 'restoring_service', events: ['rechecking_service', 'restoring_binary'] }
+  const { rerender } = render(<VpsModal vps={{ ...vps, jobs: [job] }} />)
+  expect(screen.getByText('恢复服务启动文件')).toBeInTheDocument()
+  expect(screen.getByText('重新检查已有服务并自动修复')).toBeInTheDocument()
+  rerender(<VpsModal vps={{ ...vps, jobs: [{ ...job, active: false, stage: 'rolled_back', events: ['Remote error: udp_port_in_use'] }] }} />)
+  expect(screen.getByRole('alert')).toHaveTextContent('UDP 端口正由其他进程占用')
+})
+
+it('resumes a failed host-key job with one click on its original endpoint', async () => {
+  const vps = controller()
+  const job = { id: 'a'.repeat(48), host: '203.0.113.10', auth_method: 'local_key', ssh_port: 2222, listen_port: 543, node_host: 'edge.example.org', node_port: 30543, active: false, stage: 'error', events: ['Remote error: service_unhealthy'] }
+  vps.jobs = [job]
+  vps.request.mockResolvedValue({ id: job.id })
+  render(<VpsModal vps={vps} />)
+  fireEvent.click(screen.getByRole('button', { name: '使用主机密钥继续恢复' }))
+  await waitFor(() => expect(vps.request).toHaveBeenCalledWith('deployments', expect.objectContaining({ id: job.id, auth: 'local_key', secret: '', host: job.host, ssh_port: 2222, node_host: job.node_host, node_port: 30543 }), expect.any(AbortSignal)))
+})
+
 it('resumes the original NAT endpoint instead of creating a new installation', async () => {
   const vps = controller()
   vps.jobs = [{ id: 'a'.repeat(48), host: '203.0.113.10', ssh_port: 22022, listen_port: 543, node_host: 'node.example.com', node_port: 30543, active: false, stage: 'unknown', events: [] }]

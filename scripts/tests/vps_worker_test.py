@@ -66,7 +66,7 @@ class DeploymentTests(unittest.TestCase):
         self.start(patch.object(w.shutil, 'chown'))
         self.start(patch.object(w, 'run', side_effect=self.fake_run))
         self.start(patch.object(w, 'download', side_effect=self.download))
-        self.start(patch.object(w, 'verify_listener'))
+        self.start(patch.object(w, 'service_pid', side_effect=lambda _kind: '123' if self.state['running'] else None))
         self.start(patch.object(w, 'enabled', side_effect=lambda _kind: self.state['enabled']))
         self.start(patch.object(w, 'stable', side_effect=lambda _kind: None if self.state['running'] else (_ for _ in ()).throw(RuntimeError('unhealthy'))))
         self.start(patch.object(w, 'result_node', side_effect=lambda req, config, ident: {'password': config['auth']['password'], 'obfs': config['obfs'], 'server_port': req['node_port'], 'tls': {'insecure': False}}))
@@ -114,13 +114,20 @@ class DeploymentTests(unittest.TestCase):
             if args[1] == 'add': entry.touch()
             elif entry.exists(): entry.unlink()
         elif args[0] == 'ss':
-            out = 'UNCONN 0 0 0.0.0.0:543 0.0.0.0:*' if self.fail == 'port' else ''
+            if self.fail == 'port':
+                out = 'UNCONN 0 0 0.0.0.0:543 0.0.0.0:* users:(("other",pid=321,fd=4))'
+            elif self.state['running']:
+                out = 'UNCONN 0 0 *:543 *:* users:(("hysteria",pid=123,fd=4))'
+        elif args[0] == 'id':
+            out = '998'
         elif args[0] == 'openssl':
             if args[1] == 'req':
                 if self.fail == 'certificate': raise RuntimeError('certificate_failed')
                 Path(args[args.index('-keyout') + 1]).write_text('test-key')
                 Path(args[args.index('-out') + 1]).write_text('test-cert')
             elif '-ext' in args: out = '' if self.fail == 'legacy' else 'DNS:miao-hysteria'
+            elif '-pubkey' in args: out = 'original-public-key'
+            elif '-pubout' in args: out = 'other-key' if self.fail == 'key' else 'original-public-key'
             else: out = 'subject=CN = miao-hysteria'
         elif args[-1] == 'version': out = 'Version: v2.12.1'
         if check and code: raise subprocess.CalledProcessError(code, args)
@@ -144,7 +151,10 @@ class DeploymentTests(unittest.TestCase):
         w.BINARY.write_text('old-binary')
         w.UNIT.write_text('ExecStart=' + str(w.BINARY) + ' server -c ' + str(w.CONFIG / 'config.yaml'))
         if managed:
-            w.atomic(w.ROOT / 'deployment.json', {'id': 'test-id', 'config_sha256': hashlib.sha256((w.CONFIG / 'config.yaml').read_bytes()).hexdigest()})
+            w.BINARY.write_bytes(b'new-binary')
+            w.BINARY.chmod(0o755)
+            w.write_service_file(w.UNIT if self.kind == 'systemd' else w.RC, self.kind)
+            w.atomic(w.ROOT / 'deployment.json', {'id': 'test-id', 'version': w.VERSION, 'config_sha256': hashlib.sha256((w.CONFIG / 'config.yaml').read_bytes()).hexdigest()})
         self.state.update(running=True, enabled=True)
         return config
 
@@ -191,6 +201,138 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn('recovering_existing', self.status()['phase_history'])
         self.assertEqual((w.CONFIG / 'config.yaml').read_bytes(), before)
         self.assertEqual(self.status()['node']['password'], config['auth']['password'])
+
+    def check_component_repair(self, missing, active=False):
+        config = self.existing()
+        self.state['running'] = active
+        service_file = w.UNIT if self.kind == 'systemd' else w.RC
+        paths = {'binary': w.BINARY, 'service': service_file}
+        for name in missing:
+            paths[name].unlink()
+        link = self.root / 'boot-link'
+        link.symlink_to(service_file)
+        identity = {p: (p.read_bytes(), p.stat().st_ino) for p in
+                    [*w.CONFIG.iterdir(), w.ROOT / 'deployment.json', *(p for k, p in paths.items() if k not in missing)]}
+        self.assertEqual(w.preflight(self.req)['missing'], missing)
+        w.execute(self.req, self.task, existing_only=True)
+        self.assertEqual(self.status()['stage'], 'remote_ready')
+        self.assertEqual(self.status()['deployment_id'], 'test-id')
+        self.assertEqual(self.status()['node']['password'], config['auth']['password'])
+        self.assertEqual(self.status()['node']['obfs'], config['obfs'])
+        self.assertEqual({p: (p.read_bytes(), p.stat().st_ino) for p in identity}, identity)
+        self.assertTrue(link.is_symlink() and link.exists())
+        self.assertEqual(w.BINARY.read_bytes(), b'new-binary')
+        self.assertEqual(service_file.read_text(), w.SYSTEMD_UNIT if self.kind == 'systemd' else w.OPENRC_SCRIPT)
+        self.assertEqual(self.restarts, 0 if active else 1)
+        self.assertEqual(w.download.call_count, 2 if 'binary' in missing else 1)
+        self.assertFalse((self.task / 'binary').exists())
+        next_task = self.task.with_name('b' * 48)
+        next_task.mkdir()
+        w.execute(self.req, next_task)
+        self.assertEqual(self.restarts, 0 if active else 1)
+        self.assertEqual(json.loads((next_task / 'status.json').read_text())['stage'], 'remote_ready')
+
+    def test_restore_missing_binary(self):
+        self.check_component_repair(['binary'])
+
+    def test_restore_missing_unit(self):
+        self.check_component_repair(['service'])
+
+    def test_restore_missing_binary_and_unit(self):
+        self.check_component_repair(['binary', 'service'])
+
+    def test_restore_files_of_serving_process_without_restart(self):
+        self.check_component_repair(['binary', 'service'], active=True)
+
+    def test_restore_missing_openrc_components_and_low_port_capability(self):
+        self.kind = 'openrc'
+        self.check_component_repair(['binary', 'service'])
+        self.assertTrue(any(call.args[0][0] == 'setcap' for call in w.run.call_args_list))
+
+    def test_component_restart_failure_undoes_only_new_files(self):
+        self.existing()
+        self.state['running'] = False
+        w.UNIT.unlink()
+        w.BINARY.unlink()
+        old = {p: p.stat().st_ino for p in [*w.CONFIG.iterdir(), w.ROOT / 'deployment.json']}
+        self.fail = 'restart'
+        with self.assertRaisesRegex(RuntimeError, 'restart_failed'):
+            w.execute(self.req, self.task)
+        self.assertFalse(w.BINARY.exists() or w.UNIT.exists())
+        self.assertEqual(old, {p: p.stat().st_ino for p in old})
+        self.assertEqual((self.status()['stage'], self.status()['error']), ('rolled_back', 'restart_failed'))
+
+    def test_interrupted_component_publication_preserves_identity_and_other_service(self):
+        self.existing()
+        self.state['running'] = False
+        w.UNIT.unlink()
+        w.BINARY.unlink()
+        journal = {'phase': 'restoring_components', 'init': 'systemd', 'components': ['binary', 'service'], 'running': False}
+        w.atomic(self.task / 'journal.json', journal)
+        staged = w.BINARY.with_name(w.BINARY.name + '.miao-' + self.task.name)
+        staged.write_bytes(b'new-binary')
+        os.link(staged, w.BINARY)
+        w.UNIT.write_text('independent replacement')
+        w.execute(self.req, self.task, reconcile=True)
+        self.assertEqual(self.status()['stage'], 'recovery_required')
+        self.assertEqual(w.UNIT.read_text(), 'independent replacement')
+        self.assertFalse(w.BINARY.exists())
+        self.assertTrue((w.CONFIG / 'server.key').is_file())
+
+    def test_component_repair_refuses_foreign_listener_key_or_binary(self):
+        self.existing()
+        w.UNIT.unlink()
+        self.state['running'] = False
+        for failure, code in [('port', 'udp_port_in_use'), ('key', 'managed_tls_key_mismatch'), ('checksum', 'checksum_mismatch'), ('foreign', 'managed_binary_changed')]:
+            self.fail = failure
+            if failure == 'foreign':
+                w.BINARY.write_bytes(b'unknown executable')
+            with self.subTest(failure=failure), self.assertRaisesRegex(RuntimeError, code):
+                w.execute(self.req, self.task)
+            self.assertFalse(w.UNIT.exists())
+            self.assertEqual(self.restarts, 0)
+
+    def test_failed_task_retry_cannot_install_an_empty_host(self):
+        with self.assertRaisesRegex(RuntimeError, 'managed_deployment_required'):
+            w.execute(self.req, self.task, existing_only=True)
+        w.download.assert_not_called()
+
+    def test_reconcile_interrupted_repair_completes_on_the_same_task(self):
+        self.existing()
+        self.state['running'] = False
+        w.UNIT.unlink()
+        staged = w.BINARY.with_name(w.BINARY.name + '.miao-' + self.task.name)
+        os.link(w.BINARY, staged)
+        journal = {'phase': 'restoring_components', 'components': ['binary', 'service'], 'init': 'systemd', 'running': False}
+        w.atomic(self.task / 'journal.json', journal)
+        w.execute(self.req, self.task, reconcile=True, existing_only=True)
+        self.assertEqual(self.status()['stage'], 'remote_ready')
+        self.assertIn('rechecking_service', self.status()['phase_history'])
+        self.assertNotIn('rolled_back', self.status()['phase_history'])
+        self.assertFalse(staged.exists())
+        self.assertEqual(self.restarts, 1)
+
+    def test_service_files_lost_during_restart_are_repaired_in_one_deployment(self):
+        self.existing()
+        self.state['running'] = False
+        original_service = w.service
+        def restart(action, kind, check=True):
+            if action == 'restart' and w.UNIT.exists() and not w.download.called:
+                w.UNIT.unlink()
+                w.BINARY.unlink()
+                return subprocess.CompletedProcess([], 1)
+            return original_service(action, kind, check)
+        with patch.object(w, 'service', side_effect=restart):
+            w.execute(self.req, self.task)
+        self.assertEqual(self.status()['stage'], 'remote_ready')
+        self.assertIn('repairing', self.status()['phase_history'])
+        self.assertIn('restoring_components', self.status()['phase_history'])
+
+    def test_metadata_alone_never_triggers_fresh_installation(self):
+        w.atomic(w.ROOT / 'deployment.json', {'id': 'old'})
+        with self.assertRaisesRegex(RuntimeError, 'unknown_existing_deployment'):
+            w.execute(self.req, self.task)
+        w.download.assert_not_called()
 
     def test_openrc_arm64_install_and_rollback(self):
         self.kind = 'openrc'
@@ -377,6 +519,14 @@ class DeploymentTests(unittest.TestCase):
         path.chmod(0o620)
         with self.assertRaisesRegex(RuntimeError, 'unsafe_permissions'):
             w.deployment_lock()
+
+
+class ServiceHealthTests(unittest.TestCase):
+    def test_active_service_with_a_replaced_main_pid_fails_stability_check(self):
+        with patch.object(w.time, 'sleep'), patch.object(w, 'running', return_value=True), \
+             patch.object(w, 'service_pid', side_effect=['41', '41', '42']):
+            with self.assertRaisesRegex(RuntimeError, 'service_unhealthy'):
+                w.stable('systemd')
 
 
 class BootstrapTests(unittest.TestCase):

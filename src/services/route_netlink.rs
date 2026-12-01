@@ -145,6 +145,22 @@ pub fn table(payload: &[u8]) -> u32 {
     number(payload, 15).unwrap_or_else(|| payload.get(4).copied().unwrap_or(0) as u32)
 }
 
+pub(super) const AUTO_REDIRECT_OUTPUT_MARK: u32 = 0x2024;
+
+fn is_output_bypass(rule: &[u8]) -> bool {
+    // sing-tun's output rule jumps over its input-mark lookup to the next rule.
+    rule.get(7) == Some(&2) // FR_ACT_GOTO
+        && rule.get(8..12) == Some(&[0, 0, 0, 0])
+        && number(rule, 10) == Some(AUTO_REDIRECT_OUTPUT_MARK) // FRA_FWMARK
+        && number(rule, 16).unwrap_or(u32::MAX) == u32::MAX // FRA_FWMASK
+        && priority(rule).checked_add(2).is_some_and(|target| number(rule, 4) == Some(target))
+}
+
+pub(super) fn auto_redirect_active() -> bool {
+    super::netfilter::table_handle().ok().flatten().is_some()
+        && rules().is_ok_and(|rules| rules.iter().any(|rule| is_output_bypass(rule)))
+}
+
 pub fn rules() -> io::Result<BTreeSet<Vec<u8>>> {
     let mut header = [0u8; 12];
     header[0] = libc::AF_INET as u8;
@@ -203,6 +219,21 @@ mod tests {
         value.extend_from_slice(data);
         value.resize((value.len() + 3) & !3, 0);
         value
+    }
+    #[test]
+    fn verification_mark_requires_an_exact_output_bypass_rule() {
+        let mut rule = vec![0; 12];
+        rule[7] = 2;
+        rule.extend(attr(6, &9000u32.to_ne_bytes()));
+        rule.extend(attr(10, &AUTO_REDIRECT_OUTPUT_MARK.to_ne_bytes()));
+        assert!(!is_output_bypass(&rule));
+        rule.extend(attr(4, &9002u32.to_ne_bytes()));
+        assert!(is_output_bypass(&rule));
+        rule[8] = 2;
+        assert!(!is_output_bypass(&rule));
+        rule[8] = 0;
+        rule.extend(attr(16, &0xffu32.to_ne_bytes()));
+        assert!(!is_output_bypass(&rule));
     }
     #[test]
     fn large_table_cleanup_requires_exact_owned_local_host_route() {

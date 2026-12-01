@@ -164,6 +164,21 @@ fn matching(job: &Job, req: &Connection) -> bool {
 }
 
 fn needs_reconciliation(job: &Job) -> bool {
+    if job.stage == "error"
+        && job.events.last().is_some_and(|last| {
+            last == "Remote error: service_unhealthy"
+                || (last == "Remote error: CalledProcessError"
+                    && job
+                        .events
+                        .iter()
+                        .rev()
+                        .skip(1)
+                        .take_while(|stage| *stage != "checking")
+                        .any(|stage| stage == "repairing"))
+        })
+    {
+        return true;
+    }
     // A confirmed failure or completed rollback can be retried as a new task.
     // Unknown outcomes and saved-but-unverified nodes must inspect the old task.
     ![
@@ -216,12 +231,12 @@ async fn run_vps(state: &Arc<AppState>, mut req: Connection) -> AppResult<()> {
             "SSH 密码"
         }
     );
-    let existing = vps::jobs(state)
+    let mut existing = vps::jobs(state)
         .await?
         .into_iter()
         .find(|job| matching(job, &req));
     let config = state.config.read().await.clone();
-    let mut job = if let Some((job, node)) = existing
+    let verified = if let Some((job, node)) = existing
         .as_ref()
         .and_then(|job| reusable(job, &config).map(|node| (job, node)))
     {
@@ -231,12 +246,20 @@ async fn run_vps(state: &Arc<AppState>, mut req: Connection) -> AppResult<()> {
         vps::activation_stage(state, &mut saved, "verifying_connection").await?;
         let verified = vps::verify_node(&node).await;
         saved.active = false;
-        if verified.is_err() {
+        if verified.is_ok() {
+            vps::activation_stage(state, &mut saved, "success").await?;
+            Some(saved)
+        } else {
             vps::activation_stage(state, &mut saved, "connectivity_failed").await?;
-            return Err(AppError::message("Saved VPS node failed connectivity verification; inspect UDP 543/firewall or recover it in the web panel"));
+            eprintln!("[VPS] 已保存节点连接失败，正在核查远端托管服务");
+            existing = Some(saved);
+            None
         }
-        vps::activation_stage(state, &mut saved, "success").await?;
-        saved
+    } else {
+        None
+    };
+    let mut job = if let Some(job) = verified {
+        job
     } else {
         if let Some(job) = existing {
             if needs_reconciliation(&job) {
@@ -553,6 +576,10 @@ fn phase(stage: &str) -> &str {
         "activating" => "激活远程服务",
         "checking_service" => "检查远程服务",
         "repairing" => "修复已有服务",
+        "rechecking_service" => "重新检查已有服务并自动修复",
+        "restoring_components" => "已发现托管服务缺少文件，正在恢复",
+        "restoring_binary" => "恢复 Hysteria2 程序",
+        "restoring_service" => "恢复服务启动文件",
         "remote_ready" => "远程节点就绪",
         "saving_node" => "保存节点",
         "verifying_connection" => "验证实际代理连接",
@@ -668,6 +695,11 @@ mod tests {
 
     #[test]
     fn retry_known_failures_but_reconcile_uncertain_remote_outcomes() {
+        assert!(needs_reconciliation(&Job {
+            stage: "error".into(),
+            events: vec!["Remote error: service_unhealthy".into()],
+            ..Default::default()
+        }));
         for phase in ["error", "rolled_back", "success", "proxy_failed"] {
             assert!(!needs_reconciliation(&Job {
                 stage: phase.into(),

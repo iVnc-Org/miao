@@ -35,6 +35,8 @@ pub struct Connection {
     pub idempotency_key: String,
     #[serde(skip)]
     pub start_on_commit: bool,
+    #[serde(skip)]
+    pub(crate) existing_only: bool,
 }
 impl Connection {
     pub fn validate(&mut self) -> AppResult<()> {
@@ -101,7 +103,23 @@ impl Connection {
         Ok(())
     }
     fn remote(&self) -> Value {
-        json!({"id":self.id,"listen_port":self.listen_port,"node_host":self.node_host,"node_port":self.node_port,"name":self.name,"download_proxy":self.download_proxy})
+        json!({"id":self.id,"listen_port":self.listen_port,"node_host":self.node_host,"node_port":self.node_port,"name":self.name,"download_proxy":self.download_proxy,"existing_only":self.existing_only})
+    }
+    fn matches_job(&self, job: &Job) -> bool {
+        self.host == job.host
+            && self.ssh_port == job.ssh_port
+            && self.listen_port == job.listen_port
+            && self.node_host == job.node_host
+            && self.node_port == job.node_port
+    }
+    fn remote_attempt(&self, job: &Job) -> AppResult<Self> {
+        let mut remote = self.clone();
+        if !job.remote_id.is_empty() {
+            remote.id.clone_from(&job.remote_id);
+        }
+        remote.validate()?;
+        remote.existing_only = remote.id != job.id;
+        Ok(remote)
     }
 }
 
@@ -117,7 +135,12 @@ pub struct Job {
     pub stage: String,
     pub events: Vec<String>,
     pub started: u64,
+    #[serde(default)]
+    pub resumed: u64,
+    #[serde(default)]
+    pub auth_method: String,
     pub tag: Option<String>,
+    #[serde(default)]
     pub remote_id: String,
     #[serde(default)]
     pub downloaded: u64,
@@ -193,7 +216,7 @@ pub async fn jobs(state: &AppState) -> AppResult<Vec<Job>> {
             }
         }
     }
-    jobs.sort_by(|a, b| b.started.cmp(&a.started));
+    jobs.sort_by_key(|j| std::cmp::Reverse((j.active, j.started.max(j.resumed))));
     Ok(jobs)
 }
 pub async fn recover_jobs(state: &AppState) {
@@ -293,12 +316,7 @@ pub async fn start(state: Arc<AppState>, mut req: Connection) -> AppResult<Job> 
     let records = jobs(&state).await?;
     if req.id.is_empty() && !req.idempotency_key.is_empty() {
         if let Some(job) = records.iter().find(|job| job.id == req.idempotency_key) {
-            if job.host != req.host
-                || job.ssh_port != req.ssh_port
-                || job.listen_port != req.listen_port
-                || job.node_host != req.node_host
-                || job.node_port != req.node_port
-            {
+            if !req.matches_job(job) {
                 return Err(AppError::message(
                     "Idempotency key belongs to another endpoint",
                 ));
@@ -306,7 +324,10 @@ pub async fn start(state: Arc<AppState>, mut req: Connection) -> AppResult<Job> 
             return Ok(job.clone());
         }
     }
-    if records.iter().any(|j| j.active) {
+    if let Some(active) = records.iter().find(|j| j.active) {
+        if active.id == req.id && req.matches_job(active) {
+            return Ok(active.clone());
+        }
         return Err(AppError::message("A VPS task is already running"));
     }
     let resume = !req.id.is_empty();
@@ -324,12 +345,7 @@ pub async fn start(state: Arc<AppState>, mut req: Connection) -> AppResult<Job> 
             .into_iter()
             .find(|j| j.id == req.id)
             .ok_or_else(|| AppError::message("Task not found"))?;
-        if old.host != req.host
-            || old.ssh_port != req.ssh_port
-            || old.listen_port != req.listen_port
-            || old.node_host != req.node_host
-            || old.node_port != req.node_port
-        {
+        if !req.matches_job(&old) {
             return Err(AppError::message(
                 "Resume must use the original target and ports",
             ));
@@ -362,6 +378,10 @@ pub async fn start(state: Arc<AppState>, mut req: Connection) -> AppResult<Job> 
         return Err(AppError::message("Upgrade in progress"));
     }
     job.active = true;
+    job.auth_method.clone_from(&req.auth);
+    if resume {
+        job.resumed = now();
+    }
     job.stage = if resume { "reconnecting" } else { "starting" }.into();
     job.events.push(job.stage.clone());
     if let Err(error) = save(&state, &job).await {
@@ -450,6 +470,7 @@ async fn run_job(
     job: &mut Job,
     resume: bool,
 ) -> AppResult<()> {
+    let mut remote = req.remote_attempt(job)?;
     if !resume {
         stage(state, job, "inspecting").await?;
         let report = match preflight(req.clone()).await {
@@ -466,18 +487,47 @@ async fn run_job(
             stage(state, job, "error").await?;
             return Ok(());
         }
-        ssh::script(req, &launcher(req), 30, ssh::Operation::Launch).await?;
+        ssh::script(req, &launcher(&remote), 30, ssh::Operation::Launch).await?;
     }
+    let mut can_retry = resume;
     for index in 0..900 {
         let data = ssh::script(
             req,
-            &poll_script(req, resume && index == 0),
+            &poll_script(&remote, resume && index == 0),
             30,
             ssh::Operation::Poll,
         )
         .await?;
         let value: Value = serde_json::from_slice(&data)?;
         let status = value["stage"].as_str().unwrap_or("unknown");
+        let stale_ready = can_retry
+            && status == "remote_ready"
+            && preflight(req.clone()).await?["action"] != "recover";
+        let retry_service =
+            can_retry && (failed_service_repair(&value, remote.existing_only) || stale_ready);
+        let missing_attempt = resume
+            && index == 0
+            && remote.existing_only
+            && status == "error"
+            && value["error"] == "remote_task_missing";
+        if retry_service {
+            // Keep the public job and its old remote evidence. Persist the new
+            // attempt before SSH so reconnection can attach after a lost ACK.
+            merge_remote_history(job, &value);
+            remote.id = ssh::random_id()?;
+            remote.existing_only = true;
+            job.remote_id.clone_from(&remote.id);
+            job.remote_history_count = 0;
+            job.downloaded = 0;
+            job.total = 0;
+            job.source.clear();
+            stage(state, job, "rechecking_service").await?;
+        }
+        if retry_service || missing_attempt {
+            ssh::script(req, &launcher(&remote), 30, ssh::Operation::Launch).await?;
+            can_retry = false;
+            continue;
+        }
         let history_changed = merge_remote_history(job, &value);
         let progress_changed = value["downloaded"].is_u64();
         if progress_changed {
@@ -551,7 +601,10 @@ async fn run_job(
                     ));
                 }
                 if status == "recovery_required" {
-                    job.events.push(format!("Backup: /var/lib/miao-vps/tasks/{}/backup; resolve remotely before retrying",req.id));
+                    job.events.push(format!(
+                        "Inspect remote transaction /var/lib/miao-vps/tasks/{} before retrying",
+                        remote.id
+                    ));
                 }
                 return Ok(());
             }
@@ -562,6 +615,24 @@ async fn run_job(
     Err(AppError::message(
         "Remote task still pending; re-authenticate to inspect",
     ))
+}
+fn failed_service_repair(value: &Value, existing_only: bool) -> bool {
+    let reached = |phase: &str| {
+        value["phase_history"]
+            .as_array()
+            .is_some_and(|phases| phases.iter().any(|p| p == phase))
+    };
+    let component_attempt = existing_only || reached("restoring_components");
+    match value["stage"].as_str() {
+        Some("rolled_back") => component_attempt,
+        Some("error") => {
+            value["error"] != "remote_task_missing"
+                && (component_attempt
+                    || value["error"] == "service_unhealthy"
+                    || value["error"] == "CalledProcessError" && reached("repairing"))
+        }
+        _ => false,
+    }
 }
 fn validate_remote_node(req: &Connection, node: &Value) -> AppResult<()> {
     let object = node
@@ -723,6 +794,14 @@ pub(super) async fn verify_node(node: &Value) -> AppResult<()> {
     drop(listener);
     let mut outbound = node.clone();
     outbound["tag"] = json!("vps-check");
+    // This isolated core has no TUN inbound to mark its own sockets. An
+    // already active sing-box would otherwise capture the verification flow.
+    if tokio::task::spawn_blocking(super::route_netlink::auto_redirect_active)
+        .await
+        .unwrap_or(false)
+    {
+        outbound["routing_mark"] = json!(super::route_netlink::AUTO_REDIRECT_OUTPUT_MARK);
+    }
     let config = json!({
         "log": {"disabled": true},
         "inbounds": [{"type":"socks", "tag":"in", "listen":"127.0.0.1", "listen_port":port}],
@@ -1011,9 +1090,65 @@ mod tests {
         let accepted = start(state.clone(), req.clone()).await.unwrap();
         assert_eq!(accepted.id, old.id);
         assert_eq!(accepted.stage, "activating");
+        req.id = old.id.clone();
+        req.idempotency_key.clear();
+        assert_eq!(start(state.clone(), req.clone()).await.unwrap().id, old.id);
         req.node_port = 30543;
         assert!(start(state, req).await.is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn resume_uses_the_saved_remote_attempt_and_limits_it_to_an_existing_node() {
+        let mut req = request();
+        req.id = "a".repeat(48);
+        let mut job = Job {
+            id: req.id.clone(),
+            ..Default::default()
+        };
+        let old = req.remote_attempt(&job).unwrap();
+        assert_eq!(old.id, job.id);
+        assert!(!old.existing_only);
+        job.remote_id = "b".repeat(48);
+        let current = req.remote_attempt(&job).unwrap();
+        assert_eq!(current.remote()["id"], job.remote_id);
+        assert_eq!(current.remote()["existing_only"], true);
+        assert_eq!(job.id, req.id);
+        job.remote_id = "../bad".into();
+        assert!(req.remote_attempt(&job).is_err());
+    }
+    #[test]
+    fn only_confirmed_service_failures_handoff_to_a_new_worker() {
+        assert!(failed_service_repair(
+            &json!({"stage":"error","error":"service_unhealthy"}),
+            false
+        ));
+        let mut status = json!({"stage":"error","error":"CalledProcessError","phase_history":["checking","repairing","error"]});
+        assert!(failed_service_repair(&status, false));
+        status["phase_history"] = json!(["checking", "error"]);
+        assert!(!failed_service_repair(&status, false));
+        assert!(failed_service_repair(
+            &json!({"stage":"rolled_back","phase_history":["restoring_components"]}),
+            false
+        ));
+        assert!(failed_service_repair(
+            &json!({"stage":"error","error":"udp_port_in_use"}),
+            true
+        ));
+        assert!(!failed_service_repair(
+            &json!({"stage":"error","error":"remote_task_missing"}),
+            true
+        ));
+        for stage in [
+            "unknown",
+            "rolled_back",
+            "recovery_required",
+            "checking_service",
+        ] {
+            assert!(!failed_service_repair(
+                &json!({"stage":stage,"error":"service_unhealthy"}),
+                false
+            ));
+        }
     }
     #[test]
     fn legacy_insecure_node_adopts_certificate_without_duplicates_or_credential_rotation() {

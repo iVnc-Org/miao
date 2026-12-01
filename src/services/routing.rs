@@ -257,7 +257,7 @@ pub fn apply(config: &mut Value, plan: &RoutingPlan) -> AppResult<()> {
             // Native auto-redirect supplies its own mark and rejects an explicit
             // routing_mark. The fallback needs the same bypass mark explicitly.
             if plan.effective == EffectiveRouting::PolicyRoute {
-                server["routing_mark"] = 0x2024.into();
+                server["routing_mark"] = super::route_netlink::AUTO_REDIRECT_OUTPUT_MARK.into();
             } else if let Some(fields) = server.as_object_mut() {
                 fields.remove("routing_mark");
             }

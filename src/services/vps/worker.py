@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import signal
 import stat
@@ -43,11 +44,54 @@ def atomic(path, value, mode=0o600):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temp, path)
-    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    sync_directory(path.parent)
+
+
+def sync_directory(path):
+    directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory_fd)
     finally:
         os.close(directory_fd)
+
+
+SYSTEMD_UNIT = '''[Unit]
+Description=Miao Hysteria2
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=miao-hysteria
+Group=miao-hysteria
+ExecStart=/usr/local/bin/hysteria server -c /etc/hysteria/config.yaml
+Restart=on-failure
+RestartSec=5
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+[Install]
+WantedBy=multi-user.target
+'''
+OPENRC_SCRIPT = '''#!/sbin/openrc-run
+name="Miao Hysteria2"
+command="/usr/local/bin/hysteria"
+command_args="server -c /etc/hysteria/config.yaml"
+command_user="miao-hysteria:miao-hysteria"
+command_background=true
+pidfile="/run/hysteria-server.pid"
+output_log="/var/log/hysteria-server.log"
+error_log="/var/log/hysteria-server.log"
+depend() { need net; }
+'''
+
+
+def write_service_file(path, kind):
+    path.write_text(SYSTEMD_UNIT if kind == 'systemd' else OPENRC_SCRIPT)
+    path.chmod(0o644 if kind == 'systemd' else 0o755)
 
 
 def init_kind():
@@ -86,24 +130,59 @@ def reload(kind):
 
 
 def stable(kind):
-    for _ in range(5):
+    pid = service_pid(kind)
+    for _ in range(6):
         time.sleep(1)
-        if not running(kind):
+        if not pid or not running(kind) or service_pid(kind) != pid:
             raise RuntimeError('service_unhealthy')
-    # Listener ownership and end-to-end proxy verification are checked separately.
+
+
+def service_pid(kind):
+    if kind == 'systemd':
+        pid = run(['systemctl', 'show', SERVICE, '--property=MainPID', '--value'], check=False).stdout.strip()
+    else:
+        file = Path('/run/hysteria-server.pid')
+        pid = file.read_text().strip() if file.is_file() else ''
+    return pid if pid.isdigit() and pid != '0' else None
+
+
+def owns_listener(kind, port):
+    sockets = [line for line in run(['ss', '-H', '-lunp']).stdout.splitlines()
+               if len(parts := line.split()) > 3 and parts[3].rsplit(':', 1)[-1] == str(port)]
+    if not sockets:
+        return False
+    pid = service_pid(kind)
+    if not pid or not all(('pid=' + pid + ',') in line for line in sockets):
+        raise RuntimeError('udp_port_in_use')
+    return True
 
 
 def verify_listener(kind, port):
-    if kind == 'systemd':
-        pid = run(['systemctl', 'show', SERVICE, '--property=MainPID', '--value']).stdout.strip()
-    else:
-        pid = Path('/run/hysteria-server.pid').read_text().strip()
-    if not pid.isdigit() or pid == '0':
-        raise RuntimeError('service_pid_missing')
-    sockets = run(['ss', '-H', '-lunp']).stdout
-    if not any(len(parts := line.split()) > 3 and parts[3].rsplit(':', 1)[-1] == str(port)
-               and ('pid=' + pid + ',') in line for line in sockets.splitlines()):
+    if not owns_listener(kind, port):
         raise RuntimeError('service_udp_listener_missing')
+
+
+def check_effective_unit():
+    properties = run(['systemctl', 'show', SERVICE, '-p', 'FragmentPath', '-p', 'DropInPaths'],
+                     check=False).stdout.splitlines()
+    for prop in properties:
+        if prop.startswith('DropInPaths=') and prop != 'DropInPaths=':
+            raise RuntimeError('unknown_service_override')
+        if prop.startswith('FragmentPath=') and prop not in ('FragmentPath=', 'FragmentPath=' + str(UNIT)):
+            raise RuntimeError('third_party_deployment_protected')
+
+
+def check_identity(config, san):
+    cert, key = config['tls']['cert'], config['tls']['key']
+    if not Path(cert).is_file() or not Path(key).is_file():
+        raise RuntimeError('managed_tls_files_missing')
+    valid = run(['openssl', 'verify', '-CAfile', cert, '-verify_hostname', 'miao-hysteria', cert], check=False)
+    if valid.returncode or 'DNS:miao-hysteria' not in san:
+        raise RuntimeError('invalid_certificate')
+    public = run(['openssl', 'x509', '-in', cert, '-noout', '-pubkey'], check=False)
+    private = run(['openssl', 'pkey', '-in', key, '-passin', 'pass:', '-pubout'], check=False)
+    if public.returncode or private.returncode or not public.stdout.strip() or public.stdout != private.stdout:
+        raise RuntimeError('managed_tls_key_mismatch')
 
 
 def inspect(req):
@@ -121,7 +200,7 @@ def inspect(req):
     if Path(str(UNIT) + '.d').exists() or Path('/etc/conf.d/hysteria-server').exists():
         raise RuntimeError('unknown_service_override')
     metadata = ROOT / 'deployment.json'
-    exists = any(p.exists() for p in (CONFIG, BINARY, UNIT, RC))
+    exists = any(p.exists() for p in (metadata, CONFIG, BINARY, UNIT, RC))
     if not exists:
         return {'action': 'install', 'init': kind}, None
     if CONFIG.exists() and any(path.is_symlink() for path in CONFIG.rglob('*')):
@@ -163,12 +242,39 @@ def inspect(req):
     if port != req['listen_port']:
         raise RuntimeError('existing_port_mismatch')
     if managed:
+        if metadata.stat().st_uid != 0:
+            raise RuntimeError('unsafe_permissions')
         meta = json.loads(metadata.read_text())
+        if not isinstance(meta, dict) or not isinstance(meta.get('id'), str) or not meta['id']:
+            raise RuntimeError('invalid_deployment_metadata')
         if meta.get('config_sha256') != hashlib.sha256((CONFIG / 'config.yaml').read_bytes()).hexdigest():
             raise RuntimeError('managed_config_changed')
     # Preserve a healthy legacy deployment too. Migration is explicit only when needed.
     san = run(['openssl', 'x509', '-in', str(CONFIG / 'server.crt'), '-noout', '-ext', 'subjectAltName'], check=False).stdout
-    action = 'migrate' if legacy and 'DNS:miao-hysteria' not in san else ('recover' if running(kind) else 'repair')
+    if legacy and 'DNS:miao-hysteria' not in san:
+        return {'action': 'migrate', 'init': kind, 'legacy': True}, config
+    if managed:
+        check_identity(config, san)
+        if kind == 'systemd':
+            check_effective_unit()
+        service_file = UNIT if kind == 'systemd' else RC
+        missing = [name for name, path in [('binary', BINARY), ('service', service_file)] if not path.exists()]
+        if BINARY.exists() and (not BINARY.is_file() or not os.access(BINARY, os.X_OK) or BINARY.stat().st_uid != 0):
+            raise RuntimeError('invalid_managed_binary')
+        if service_file.exists() and (not service_file.is_file() or service_file.stat().st_uid != 0 or
+                service_file.read_text() != (SYSTEMD_UNIT if kind == 'systemd' else OPENRC_SCRIPT)):
+            raise RuntimeError('unknown_service_override')
+        if missing:
+            version = meta.get('version')
+            if not isinstance(version, str) or not re.fullmatch(r'v2\.\d+\.\d+', version):
+                raise RuntimeError('unknown_deployed_version')
+            account = run(['id', '-u', 'miao-hysteria'], check=False)
+            if account.returncode or not account.stdout.strip().isdigit() or int(account.stdout) == 0:
+                raise RuntimeError('unsafe_service_account')
+            owns_listener(kind, port)
+            return {'action': 'restore_components', 'init': kind, 'missing': missing, 'version': version}, config
+    listening = owns_listener(kind, port)
+    action = 'recover' if listening and running(kind) else 'repair'
     return {'action': action, 'init': kind, 'legacy': legacy}, config
 
 
@@ -218,6 +324,32 @@ def download(url, path, prefix, progress=None):
     raise RuntimeError('download_failed')
 
 
+def release_binary(task, req, stage, version, existing=None):
+    stage('downloading')
+    arch = 'amd64' if platform.machine() == 'x86_64' else 'arm64'
+    asset = 'hysteria-linux-' + arch
+    base = 'https://github.com/apernet/hysteria/releases/download/app/' + version + '/'
+    binary = existing or task / 'binary'
+    if existing is None:
+        download(base + asset, binary, req.get('download_proxy', ''),
+                 lambda size, total, source: stage('downloading', downloaded=size, total=total, source=source))
+    hashes = task / 'hashes.txt'
+    download(base + 'hashes.txt', hashes, req.get('download_proxy', ''))
+    stage('verifying_download')
+    expected = [line.split()[0] for line in hashes.read_text().splitlines()
+                if len(line.split()) == 2 and line.split()[1].lstrip('*') in ('build/' + asset, asset)]
+    if len(expected) != 1 or not re.fullmatch(r'[a-fA-F0-9]{64}', expected[0]):
+        raise RuntimeError('checksum_mismatch')
+    if hashlib.sha256(binary.read_bytes()).hexdigest() != expected[0].lower():
+        raise RuntimeError('managed_binary_changed' if existing else 'checksum_mismatch')
+    if existing is not None:
+        return binary
+    binary.chmod(0o755)
+    if not re.search(r'(?<![\w.])v?' + re.escape(version[1:]) + r'(?![\w.])', run([str(binary), 'version']).stdout):
+        raise RuntimeError('binary_version_mismatch')
+    return binary
+
+
 def remove(path):
     if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path)
@@ -225,8 +357,32 @@ def remove(path):
         path.unlink()
 
 
+def component_paths(kind, missing, task):
+    files = {'binary': BINARY, 'service': UNIT if kind == 'systemd' else RC}
+    for name in missing:
+        path = files[name]
+        yield name, path, path.with_name(path.name + '.miao-' + task.name)
+
+
 def restore(task, journal):
     kind = journal['init']
+    if 'components' in journal:
+        if journal.get('starting'):
+            service('stop', kind, False)
+            if running(kind):
+                raise RuntimeError('cannot_stop_service')
+        for _, path, staged in component_paths(kind, journal['components'], task):
+            if path.exists() or path.is_symlink():
+                if path.is_symlink() or not staged.is_file() or not path.samefile(staged):
+                    raise RuntimeError('repair_component_changed')
+                path.unlink()
+            remove(staged)
+            if path.parent.is_dir():
+                sync_directory(path.parent)
+        reload(kind)
+        if journal['running'] and not running(kind):
+            raise RuntimeError('original_service_unavailable')
+        return
     service('stop', kind, False)
     if running(kind):
         raise RuntimeError('cannot_stop_service')
@@ -334,7 +490,92 @@ def wait_for_deployment_lock(lock, stage):
             time.sleep(min(1, remaining))
 
 
-def execute(req, task, reconcile=False):
+def error_code(exc):
+    return str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+
+
+@contextlib.contextmanager
+def activation(task, journal, stage):
+    atomic(task / 'journal.json', journal)
+    try:
+        yield
+    except BaseException as exc:
+        if journal['phase'] == 'healthy':
+            raise
+        stage('rolling_back')
+        # Older workers only know how to undo full installations. They must
+        # never interpret a component journal as an empty installation backup.
+        journal['phase'] = 'undoing_components' if 'components' in journal else 'rolling_back'
+        atomic(task / 'journal.json', journal)
+        try:
+            restore(task, journal)
+            journal['phase'] = 'rolled_back'
+            atomic(task / 'journal.json', journal)
+            stage('rolled_back', error=error_code(exc))
+        except BaseException as rollback_error:
+            stage('recovery_required', error=error_code(rollback_error))
+        raise
+
+
+def finish_activation(task, journal, stage, node, deployment_id):
+    atomic(task / 'journal.json', dict(journal, phase='healthy'))
+    journal['phase'] = 'healthy'
+    stage('remote_ready', node=node, deployment_id=deployment_id)
+    with contextlib.suppress(OSError):
+        for _, _, staged in component_paths(journal['init'], journal.get('components', []), task):
+            remove(staged)
+        for artifact in ('binary', 'hashes.txt', 'config'):
+            remove(task / artifact)
+        completed = []
+        for path in (ROOT / 'tasks').glob('*/journal.json'):
+            if (path.parent / 'backup').is_dir():
+                with contextlib.suppress(OSError, ValueError, KeyError):
+                    if json.loads(path.read_text())['phase'] in ('healthy', 'rolled_back'):
+                        completed.append(path.parent)
+        for old_task in sorted(completed, key=lambda p: p.stat().st_mtime, reverse=True)[2:]:
+            remove(old_task / 'backup')
+
+
+def repair_components(req, task, info, stage, node, deployment_id):
+    kind, missing = info['init'], info['missing']
+    stage('restoring_components')
+    binary = release_binary(task, req, stage, info['version'], None if 'binary' in missing else BINARY)
+    journal = {'phase': 'restoring_components', 'init': kind, 'components': missing, 'running': running(kind)}
+    for _, path, staged in component_paths(kind, missing, task):
+        if path.exists() or path.is_symlink() or staged.exists() or staged.is_symlink():
+            raise RuntimeError('repair_component_changed')
+    with activation(task, journal, stage):
+        for name, path, staged in component_paths(kind, missing, task):
+            stage('restoring_' + name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            staged.touch(mode=0o600, exist_ok=False)
+            if name == 'binary':
+                shutil.copy2(binary, staged)
+                if kind == 'openrc' and req['listen_port'] < 1024:
+                    run(['setcap', 'cap_net_bind_service=+ep', str(staged)])
+            else:
+                write_service_file(staged, kind)
+            # Atomic publication without replacing a concurrently created file.
+            # Keep the other link until commit to identify exactly what we own.
+            with staged.open('rb') as stream:
+                os.fsync(stream.fileno())
+            os.link(staged, path)
+            sync_directory(path.parent)
+        reload(kind)
+        if kind == 'systemd':
+            check_effective_unit()
+        if not owns_listener(kind, req['listen_port']) or not running(kind):
+            journal['starting'] = True
+            atomic(task / 'journal.json', journal)
+            if service('restart', kind, False).returncode:
+                raise RuntimeError('service_start_failed')
+        stage('checking_service')
+        stable(kind)
+        verify_listener(kind, req['listen_port'])
+        finish_activation(task, journal, stage, node, deployment_id)
+
+
+def execute(req, task, reconcile=False, existing_only=False):
     def stage(value, **extra):
         publish_status(task, value, **extra)
     with deployment_lock() as lock:
@@ -342,29 +583,57 @@ def execute(req, task, reconcile=False):
         # Repair an interrupted previous activation before allowing new work.
         for journal_path in sorted((ROOT / 'tasks').glob('*/journal.json')):
             old = json.loads(journal_path.read_text())
-            if old['phase'] in ('activating', 'rolling_back'):
-                old['phase'] = 'rolling_back'
+            if old['phase'] in ('activating', 'rolling_back', 'restoring_components', 'undoing_components'):
+                old['phase'] = 'undoing_components' if 'components' in old else 'rolling_back'
                 atomic(journal_path, old)
-                restore(journal_path.parent, old)
+                try:
+                    restore(journal_path.parent, old)
+                except Exception as exc:
+                    publish_status(journal_path.parent, 'recovery_required', error=error_code(exc))
+                    stage('recovery_required', error=error_code(exc))
+                    return
                 old['phase'] = 'rolled_back'
                 atomic(journal_path, old)
-                publish_status(journal_path.parent, 'rolled_back')
                 if journal_path.parent == task:
+                    if 'components' in old and reconcile:
+                        stage('rechecking_service')
+                        continue
+                    stage('rolled_back')
                     return
+                publish_status(journal_path.parent, 'rolled_back')
         stage('checking')
         info, config = inspect(req)
         kind = info['init']
         deployment_id = (json.loads((ROOT / 'deployment.json').read_text()).get('id')
                          if (ROOT / 'deployment.json').exists() else secrets.token_hex(16))
-        if config and info['action'] != 'migrate':
-            if info['action'] == 'recover':
-                stage('recovering_existing')
-            if info['action'] == 'repair':
-                stage('repairing')
-                # No config rewrite and no credential rotation for repair.
-                service('restart', kind)
-                stable(kind)
+        if existing_only and info['action'] in ('install', 'migrate'):
+            raise RuntimeError('managed_deployment_required')
+        if info['action'] == 'restore_components':
             node = result_node(req, config, deployment_id)
+            repair_components(req, task, info, stage, node, deployment_id)
+            return
+        if config and info['action'] != 'migrate':
+            node = result_node(req, config, deployment_id)
+            try:
+                if info['action'] == 'recover':
+                    stage('recovering_existing')
+                else:
+                    stage('repairing')
+                    if service('restart', kind, False).returncode:
+                        raise RuntimeError('service_start_failed')
+                stage('checking_service')
+                stable(kind)
+                verify_listener(kind, req['listen_port'])
+            except RuntimeError as exc:
+                if str(exc) not in ('service_start_failed', 'service_unhealthy', 'service_udp_listener_missing'):
+                    raise
+                # The files can disappear after inspection while systemd still
+                # has the old unit cached. Diagnose once under the same lock.
+                latest, current = inspect(req)
+                if latest['action'] != 'restore_components':
+                    raise
+                repair_components(req, task, latest, stage, result_node(req, current, deployment_id), deployment_id)
+                return
             stage('remote_ready', node=node, deployment_id=deployment_id)
             return
         if reconcile:
@@ -377,23 +646,7 @@ def execute(req, task, reconcile=False):
         sockets = run(['ss', '-H', '-lun']).stdout
         if not config and any(line.split()[3].rsplit(':', 1)[-1] == str(req['listen_port']) for line in sockets.splitlines() if len(line.split()) > 3):
             raise RuntimeError('udp_port_in_use')
-        stage('downloading')
-        arch = 'amd64' if platform.machine() == 'x86_64' else 'arm64'
-        asset = 'hysteria-linux-' + arch
-        base = 'https://github.com/apernet/hysteria/releases/download/app/' + VERSION + '/'
-        binary = task / 'binary'
-        download(base + asset, binary, req.get('download_proxy', ''),
-                 lambda size, total, source: stage('downloading', downloaded=size, total=total, source=source))
-        hashes = task / 'hashes.txt'
-        download(base + 'hashes.txt', hashes, req.get('download_proxy', ''))
-        stage('verifying_download')
-        expected = [line.split()[0] for line in hashes.read_text().splitlines()
-                    if len(line.split()) == 2 and line.split()[1].lstrip('*') in ('build/' + asset, asset)]
-        if len(expected) != 1 or hashlib.sha256(binary.read_bytes()).hexdigest() != expected[0]:
-            raise RuntimeError('checksum_mismatch')
-        binary.chmod(0o755)
-        if VERSION.lstrip('v') not in run([str(binary), 'version']).stdout:
-            raise RuntimeError('binary_version_mismatch')
+        binary = release_binary(task, req, stage, VERSION)
         stage('preparing')
         new_config = task / 'config'
         if config:
@@ -425,8 +678,7 @@ def execute(req, task, reconcile=False):
                 else:
                     shutil.copy2(path, backup / str(index))
         journal = {'phase': 'activating', 'init': kind, 'running': running(kind), 'enabled': enabled(kind)}
-        atomic(task / 'journal.json', journal)
-        try:
+        with activation(task, journal, stage):
             stage('activating')
             # /etc and /usr/local staging are on their destination filesystems.
             config_stage = CONFIG.with_name('hysteria.miao-' + task.name)
@@ -453,12 +705,9 @@ def execute(req, task, reconcile=False):
             os.replace(config_stage, CONFIG)
             os.replace(binary_stage, BINARY)
             if kind == 'systemd':
-                unit = '''[Unit]\nDescription=Miao Hysteria2\nAfter=network-online.target\nWants=network-online.target\n[Service]\nUser=miao-hysteria\nGroup=miao-hysteria\nExecStart=/usr/local/bin/hysteria server -c /etc/hysteria/config.yaml\nRestart=on-failure\nRestartSec=5\nLogRateLimitIntervalSec=30s\nLogRateLimitBurst=100\nNoNewPrivileges=true\nPrivateTmp=true\nProtectHome=true\nProtectSystem=strict\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n[Install]\nWantedBy=multi-user.target\n'''
-                UNIT.write_text(unit)
-                UNIT.chmod(0o644)
+                write_service_file(UNIT, kind)
             else:
-                RC.write_text('''#!/sbin/openrc-run\nname="Miao Hysteria2"\ncommand="/usr/local/bin/hysteria"\ncommand_args="server -c /etc/hysteria/config.yaml"\ncommand_user="miao-hysteria:miao-hysteria"\ncommand_background=true\npidfile="/run/hysteria-server.pid"\noutput_log="/var/log/hysteria-server.log"\nerror_log="/var/log/hysteria-server.log"\ndepend() { need net; }\n''')
-                RC.chmod(0o755)
+                write_service_file(RC, kind)
                 if not LOGROTATE.exists():
                     LOGROTATE.parent.mkdir(parents=True, exist_ok=True)
                     LOGROTATE.write_text('/var/log/hysteria-server.log {\n daily\n rotate 7\n size 10M\n missingok\n notifempty\n compress\n copytruncate\n}\n')
@@ -474,38 +723,7 @@ def execute(req, task, reconcile=False):
             atomic(ROOT / 'deployment.json', {'id': deployment_id, 'version': VERSION,
                    'config_sha256': hashlib.sha256((CONFIG / 'config.yaml').read_bytes()).hexdigest()})
             node = result_node(req, config, deployment_id)
-            journal['phase'] = 'healthy'
-            atomic(task / 'journal.json', journal)
-            stage('remote_ready', node=node, deployment_id=deployment_id)
-            with contextlib.suppress(OSError):
-                for artifact in ('binary', 'hashes.txt', 'config'):
-                    remove(task / artifact)
-                completed = []
-                for path in (ROOT / 'tasks').glob('*/journal.json'):
-                    try:
-                        if json.loads(path.read_text())['phase'] in ('healthy', 'rolled_back'):
-                            completed.append(path.parent)
-                    except (OSError, ValueError, KeyError):
-                        pass
-                for old_task in sorted(completed, key=lambda p: p.stat().st_mtime, reverse=True)[2:]:
-                    remove(old_task / 'backup')
-        except BaseException:
-            # After durable commit, publishing/cleanup failure must never roll back
-            # a node which the client may already have imported. Reconcile can
-            # reconstruct the result from the committed deployment.
-            if journal['phase'] == 'healthy':
-                raise
-            stage('rolling_back')
-            journal['phase'] = 'rolling_back'
-            atomic(task / 'journal.json', journal)
-            try:
-                restore(task, journal)
-                journal['phase'] = 'rolled_back'
-                atomic(task / 'journal.json', journal)
-                stage('rolled_back')
-            except BaseException:
-                stage('recovery_required', backup=str(backup))
-            raise
+            finish_activation(task, journal, stage, node, deployment_id)
 
 
 def main():
@@ -529,7 +747,7 @@ def main():
     task = ROOT / 'tasks' / req['id']
     try:
         atomic(task / 'process.json', {'pid': os.getpid(), 'start': Path('/proc/self/stat').read_text().split()[21]})
-        execute(req, task, sys.argv[1] == 'reconcile')
+        execute(req, task, sys.argv[1] == 'reconcile', req.get('existing_only', False))
     except BaseException as exc:
         current = json.loads((task / 'status.json').read_text()) if (task / 'status.json').exists() else {}
         journal_path = task / 'journal.json'
