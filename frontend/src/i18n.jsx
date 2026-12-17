@@ -155,7 +155,7 @@ const ZH = {
   'subModal.displayNamePh': '例如：备用订阅',
   'subModal.content': '订阅内容',
   'subModal.contentPh': 'Base64、URI 列表或 Clash YAML',
-  'subModal.protocolHint': '自动识别 SS、AnyTLS、SOCKS5、HTTP(S)、Hysteria2、TUIC 和 VLESS，支持 Base64 内容。普通网页链接自动跳过。',
+  'subModal.protocolHint': '自动识别 SS、AnyTLS、SOCKS5、HTTP(S)、Hysteria2、TUIC、VLESS 和 Trojan，支持 Base64 内容。普通网页链接自动跳过。',
 
   'poolTest.title': '代理节点测试',
   'poolTest.closeAria': '关闭测试结果',
@@ -477,7 +477,7 @@ const EN = {
   'subModal.displayNamePh': 'e.g. backup',
   'subModal.content': 'Subscription content',
   'subModal.contentPh': 'Base64, URI list, or Clash YAML',
-  'subModal.protocolHint': 'Automatically detects SS, AnyTLS, SOCKS5, HTTP(S), Hysteria2, TUIC and VLESS, including Base64 content. Ordinary web links are skipped.',
+  'subModal.protocolHint': 'Automatically detects SS, AnyTLS, SOCKS5, HTTP(S), Hysteria2, TUIC, VLESS and Trojan, including Base64 content. Ordinary web links are skipped.',
 
   'poolTest.title': 'Proxy node test',
   'poolTest.closeAria': 'Close test result',

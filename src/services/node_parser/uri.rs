@@ -40,6 +40,16 @@ fn uri_alias(url: &Url, keys: &[&str]) -> AppResult<Option<String>> {
     Ok(result)
 }
 
+const URI_TLS_KEYS: &[&str] = &[
+    "sni",
+    "peer",
+    "insecure",
+    "allow_insecure",
+    "allowInsecure",
+    "alpn",
+];
+const URI_TRANSPORT_KEYS: &[&str] = &["headerType", "path", "host", "serviceName", "mode"];
+
 fn uri_tls(url: &Url) -> AppResult<JsonValue> {
     let mut tls = json!({"enabled": true, "insecure": uri_bool(url, &["insecure", "allow_insecure", "allowInsecure"])?.unwrap_or(false)});
     if let Some(sni) = uri_alias(url, &["sni", "peer"])? {
@@ -53,6 +63,126 @@ fn uri_tls(url: &Url) -> AppResult<JsonValue> {
             .collect::<Vec<_>>());
     }
     Ok(tls)
+}
+
+fn uri_tls_security(
+    url: &Url,
+    default_security: &str,
+    protocol: &str,
+) -> AppResult<Option<JsonValue>> {
+    let security = query_value(url, "security")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default_security.to_string());
+
+    match security.as_str() {
+        "none" => {
+            if ["pbk", "sid", "fp"]
+                .iter()
+                .chain(URI_TLS_KEYS.iter())
+                .any(|key| query_value(url, key).is_some())
+            {
+                return Err(AppError::message(format!(
+                    "{protocol} TLS parameters require security=tls or reality"
+                )));
+            }
+            Ok(None)
+        }
+        security @ ("tls" | "reality") => {
+            let mut tls = uri_tls(url)?;
+            let fingerprint = query_value(url, "fp").filter(|s| !s.is_empty() && s != "none");
+            if let Some(fp) = fingerprint.as_deref() {
+                validate_client_fingerprint(fp).map_err(|_| {
+                    AppError::message(format!("Unsupported {protocol} TLS fingerprint"))
+                })?;
+                tls["utls"] = json!({"enabled":true,"fingerprint":fp});
+            }
+            if security == "reality" {
+                let public_key = query_value(url, "pbk")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::message("Reality missing public key"))?;
+                if fingerprint.is_none() {
+                    return Err(AppError::message("Reality requires fp/uTLS"));
+                }
+                let short_id = query_value(url, "sid").unwrap_or_default();
+                if short_id.len() > 16
+                    || !short_id.len().is_multiple_of(2)
+                    || !short_id.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    return Err(AppError::message("Invalid Reality short ID"));
+                }
+                if general_purpose::URL_SAFE_NO_PAD
+                    .decode(&public_key)
+                    .map_or(true, |v| v.len() != 32)
+                {
+                    return Err(AppError::message("Invalid Reality public key"));
+                }
+                tls["reality"] =
+                    json!({"enabled":true,"public_key":public_key,"short_id":short_id});
+            } else if query_value(url, "pbk").is_some() || query_value(url, "sid").is_some() {
+                return Err(AppError::message(
+                    "Reality parameters require security=reality",
+                ));
+            }
+            Ok(Some(tls))
+        }
+        _ => Err(AppError::message(format!(
+            "Unsupported {protocol} security"
+        ))),
+    }
+}
+
+fn build_uri_v2ray_transport(
+    url: &Url,
+    network: &str,
+    protocol: &str,
+) -> AppResult<Option<JsonValue>> {
+    let valid_transport_keys: &[&str] = match network {
+        "tcp" => &["headerType"],
+        "ws" | "http" | "h2" => &["path", "host"],
+        "grpc" => &["serviceName", "mode"],
+        _ => &[],
+    };
+    for key in URI_TRANSPORT_KEYS {
+        if query_value(url, key).is_some() && !valid_transport_keys.contains(key) {
+            return Err(AppError::message(format!(
+                "URI parameter does not apply to the selected {protocol} transport"
+            )));
+        }
+    }
+
+    let mut transport_node = json!({"network":network});
+    match network {
+        "ws" => {
+            transport_node["ws-opts"] =
+                json!({"path":query_value(url,"path").unwrap_or_else(|| "/".into())});
+            if let Some(host) = query_value(url, "host") {
+                transport_node["ws-opts"]["headers"] = json!({"Host":host});
+            }
+        }
+        "grpc" => {
+            if query_value(url, "mode").is_some_and(|v| v != "gun") {
+                return Err(AppError::message("Unsupported gRPC mode"));
+            }
+            transport_node["grpc-opts"] =
+                json!({"grpc-service-name":query_value(url,"serviceName").unwrap_or_default()});
+        }
+        "http" | "h2" => {
+            transport_node[format!("{network}-opts")] = json!({"path":query_value(url,"path").unwrap_or_else(|| "/".into()),"host":query_value(url,"host").map(|s|s.split(',').map(str::to_string).collect::<Vec<_>>()).unwrap_or_default()});
+        }
+        "tcp" => {
+            if query_value(url, "headerType").is_some_and(|v| !matches!(v.as_str(), "none" | "")) {
+                return Err(AppError::message("Unsupported TCP header type"));
+            }
+        }
+        _ => {
+            return Err(AppError::message(format!(
+                "Unsupported {protocol} transport"
+            )))
+        }
+    }
+    let transport_node = serde_yaml::to_value(transport_node)?;
+    build_v2ray_transport(&transport_node)
+        .map_err(|_| AppError::message(format!("Invalid {protocol} transport")))
 }
 
 fn has_proxy_authority(payload: &str) -> bool {
@@ -179,14 +309,6 @@ pub(super) fn parse_extended_uri(uri: &str) -> AppResult<(String, JsonValue)> {
     if typ != "http" && !matches!(url.path(), "" | "/") {
         return Err(AppError::message("Unexpected path in proxy URI"));
     }
-    let tls_keys = [
-        "sni",
-        "peer",
-        "insecure",
-        "allow_insecure",
-        "allowInsecure",
-        "alpn",
-    ];
     let protocol_keys: &[&str] = match typ {
         "socks" => &[],
         "http" => &[],
@@ -196,6 +318,18 @@ pub(super) fn parse_extended_uri(uri: &str) -> AppResult<(String, JsonValue)> {
             "udp_relay_mode",
             "zero_rtt_handshake",
             "reduce_rtt",
+        ],
+        "trojan" => &[
+            "security",
+            "pbk",
+            "sid",
+            "fp",
+            "type",
+            "path",
+            "host",
+            "serviceName",
+            "mode",
+            "headerType",
         ],
         "vless" => &[
             "encryption",
@@ -218,7 +352,7 @@ pub(super) fn parse_extended_uri(uri: &str) -> AppResult<(String, JsonValue)> {
     for (key, _) in url.query_pairs() {
         let tls_allowed = !matches!(typ, "socks") && (typ != "http" || scheme == "https");
         if !(protocol_keys.contains(&key.as_ref())
-            || tls_allowed && tls_keys.contains(&key.as_ref()))
+            || tls_allowed && URI_TLS_KEYS.contains(&key.as_ref()))
         {
             return Err(AppError::message(
                 "Unknown or unsupported URI query parameter",
@@ -297,6 +431,24 @@ pub(super) fn parse_extended_uri(uri: &str) -> AppResult<(String, JsonValue)> {
                 obj["zero_rtt_handshake"] = json!(value);
             }
         }
+        "trojan" => {
+            if user.is_empty() {
+                return Err(AppError::message("Trojan URI missing password"));
+            }
+            if password.is_some() {
+                return Err(AppError::message(
+                    "Trojan URI must not contain a separate password component",
+                ));
+            }
+            obj["password"] = json!(user);
+            if let Some(tls) = uri_tls_security(&url, "tls", "Trojan")? {
+                obj["tls"] = tls;
+            }
+            let network = query_value(&url, "type").unwrap_or_else(|| "tcp".to_string());
+            if let Some(transport) = build_uri_v2ray_transport(&url, &network, "Trojan")? {
+                obj["transport"] = transport;
+            }
+        }
         "vless" => {
             validate_uuid(&user).map_err(|_| AppError::message("Invalid VLESS UUID"))?;
             if password.is_some() {
@@ -318,111 +470,17 @@ pub(super) fn parse_extended_uri(uri: &str) -> AppResult<(String, JsonValue)> {
                     .map_err(|_| AppError::message("Unsupported VLESS packet encoding"))?;
                 obj["packet_encoding"] = json!(encoding);
             }
-            match query_value(&url, "security").as_deref().unwrap_or("none") {
-                "none" | "" => {
-                    if ["pbk", "sid", "fp"]
-                        .iter()
-                        .chain(tls_keys.iter())
-                        .any(|key| query_value(&url, key).is_some())
-                    {
-                        return Err(AppError::message(
-                            "VLESS TLS parameters require security=tls or reality",
-                        ));
-                    }
-                }
-                security @ ("tls" | "reality") => {
-                    let mut tls = uri_tls(&url)?;
-                    let fingerprint =
-                        query_value(&url, "fp").filter(|s| !s.is_empty() && s != "none");
-                    if let Some(fp) = fingerprint.as_deref() {
-                        validate_client_fingerprint(fp)
-                            .map_err(|_| AppError::message("Unsupported VLESS TLS fingerprint"))?;
-                        tls["utls"] = json!({"enabled":true,"fingerprint":fp});
-                    }
-                    if security == "reality" {
-                        let public_key = query_value(&url, "pbk")
-                            .filter(|s| !s.is_empty())
-                            .ok_or_else(|| AppError::message("Reality missing public key"))?;
-                        if fingerprint.is_none() {
-                            return Err(AppError::message("Reality requires fp/uTLS"));
-                        }
-                        let short_id = query_value(&url, "sid").unwrap_or_default();
-                        if short_id.len() > 16
-                            || !short_id.len().is_multiple_of(2)
-                            || !short_id.chars().all(|c| c.is_ascii_hexdigit())
-                        {
-                            return Err(AppError::message("Invalid Reality short ID"));
-                        }
-                        if general_purpose::URL_SAFE_NO_PAD
-                            .decode(&public_key)
-                            .map_or(true, |v| v.len() != 32)
-                        {
-                            return Err(AppError::message("Invalid Reality public key"));
-                        }
-                        tls["reality"] =
-                            json!({"enabled":true,"public_key":public_key,"short_id":short_id});
-                    } else if query_value(&url, "pbk").is_some()
-                        || query_value(&url, "sid").is_some()
-                    {
-                        return Err(AppError::message(
-                            "Reality parameters require security=reality",
-                        ));
-                    }
-                    obj["tls"] = tls;
-                }
-                _ => return Err(AppError::message("Unsupported VLESS security")),
+            if let Some(tls) = uri_tls_security(&url, "none", "VLESS")? {
+                obj["tls"] = tls;
             }
             // Reuse YAML transport construction so both formats have identical support.
             let network = query_value(&url, "type").unwrap_or_else(|| "tcp".to_string());
-            let valid_transport_keys: &[&str] = match network.as_str() {
-                "tcp" => &["headerType"],
-                "ws" | "http" | "h2" => &["path", "host"],
-                "grpc" => &["serviceName", "mode"],
-                _ => &[],
-            };
-            for key in ["headerType", "path", "host", "serviceName", "mode"] {
-                if query_value(&url, key).is_some() && !valid_transport_keys.contains(&key) {
-                    return Err(AppError::message(
-                        "URI parameter does not apply to the selected VLESS transport",
-                    ));
-                }
-            }
             if obj.get("flow").is_some() && (network != "tcp" || obj.get("tls").is_none()) {
                 return Err(AppError::message(
                     "VLESS Vision requires TCP and TLS/Reality",
                 ));
             }
-            let mut transport_node = json!({"network":network});
-            match network.as_str() {
-                "ws" => {
-                    transport_node["ws-opts"] =
-                        json!({"path":query_value(&url,"path").unwrap_or_else(|| "/".into())});
-                    if let Some(host) = query_value(&url, "host") {
-                        transport_node["ws-opts"]["headers"] = json!({"Host":host});
-                    }
-                }
-                "grpc" => {
-                    if query_value(&url, "mode").is_some_and(|v| v != "gun") {
-                        return Err(AppError::message("Unsupported gRPC mode"));
-                    }
-                    transport_node["grpc-opts"] = json!({"grpc-service-name":query_value(&url,"serviceName").unwrap_or_default()});
-                }
-                "http" | "h2" => {
-                    transport_node[format!("{network}-opts")] = json!({"path":query_value(&url,"path").unwrap_or_else(|| "/".into()),"host":query_value(&url,"host").map(|s|s.split(',').map(str::to_string).collect::<Vec<_>>()).unwrap_or_default()});
-                }
-                "tcp" => {
-                    if query_value(&url, "headerType")
-                        .is_some_and(|v| !matches!(v.as_str(), "none" | ""))
-                    {
-                        return Err(AppError::message("Unsupported TCP header type"));
-                    }
-                }
-                _ => return Err(AppError::message("Unsupported VLESS transport")),
-            }
-            let transport_node = serde_yaml::to_value(transport_node)?;
-            if let Some(transport) = build_v2ray_transport(&transport_node)
-                .map_err(|_| AppError::message("Invalid VLESS transport"))?
-            {
+            if let Some(transport) = build_uri_v2ray_transport(&url, &network, "VLESS")? {
                 obj["transport"] = transport;
             }
         }

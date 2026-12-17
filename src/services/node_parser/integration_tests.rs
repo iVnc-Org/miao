@@ -103,14 +103,15 @@ async fn local_proxy_round_trips() {
     let private_key = extract_key("PrivateKey:");
     let public_key = extract_key("PublicKey:");
     // Keep ports distinct even when the OS immediately reuses an ephemeral port.
-    let sockets: Vec<_> = (0..5)
+    let sockets: Vec<_> = (0..6)
         .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
     let ports: Vec<_> = sockets
         .iter()
         .map(|s| s.local_addr().unwrap().port())
         .collect();
-    let (socks, https, hy2, tuic, vless) = (ports[0], ports[1], ports[2], ports[3], ports[4]);
+    let (socks, https, hy2, tuic, vless, trojan) =
+        (ports[0], ports[1], ports[2], ports[3], ports[4], ports[5]);
     let uuid = "123e4567-e89b-12d3-a456-426614174000";
     let tls = json!({"enabled":true,"certificate_path":cert,"key_path":key,"curve_preferences":["X25519"]});
     let server_config = json!({
@@ -120,6 +121,7 @@ async fn local_proxy_round_trips() {
             {"type":"http","listen":"127.0.0.1","listen_port":https,"users":[{"username":"user","password":"p@ss"}],"tls":tls},
             {"type":"hysteria2","listen":"127.0.0.1","listen_port":hy2,"users":[{"name":"test","password":"p@ss"}],"tls":tls},
             {"type":"tuic","listen":"127.0.0.1","listen_port":tuic,"users":[{"uuid":uuid,"password":"p@ss"}],"tls":tls},
+            {"type":"trojan","listen":"127.0.0.1","listen_port":trojan,"users":[{"name":"test","password":"p@ss"}],"tls":tls},
             {"type":"vless","listen":"127.0.0.1","listen_port":vless,"users":[{"uuid":uuid}],"tls":{"enabled":true,"server_name":"localhost","reality":{"enabled":true,"private_key":private_key,"short_id":[""],"handshake":{"server":"127.0.0.1","server_port":https}}}}
         ],
         "outbounds":[{"type":"direct","tag":"direct"}]
@@ -143,6 +145,7 @@ async fn local_proxy_round_trips() {
         format!("https://{}", general_purpose::STANDARD.encode(format!("user:p%40ss@127.0.0.1:{https}/?sni=localhost&insecure=1#编码代理"))),
         format!("hy2://p%40ss@127.0.0.1:{hy2}?sni=localhost&insecure=1#hy2"),
         format!("tuic://{uuid}:p%40ss@127.0.0.1:{tuic}?sni=localhost&allow_insecure=1&congestion_control=bbr#tuic"),
+        format!("trojan://p%40ss@127.0.0.1:{trojan}?sni=localhost&insecure=1#trojan"),
         format!("vless://{uuid}@127.0.0.1:{vless}?type=tcp&security=reality&pbk={public_key}&sni=localhost&fp=chrome#vless"),
     ];
     for uri in uris {

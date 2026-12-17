@@ -6,7 +6,7 @@
 
 ## 支持的内容与协议
 
-面板的“粘贴内容”支持 Clash.Meta YAML、明文 URI 列表及 Base64 编码的 URI 列表。URI 支持 `ss://`、`anytls://`、`socks5://`（或 `socks://`）、`hysteria2://`（或 `hy2://`）、TUIC v5 的 `tuic://` 和 `vless://`。VLESS 支持 TCP、WS、gRPC、HTTP/H2，以及 TLS/Reality；不支持的加密、传输或 URI 参数会明确报错，不会静默丢弃。
+面板的“粘贴内容”支持 Clash.Meta YAML、明文 URI 列表及 Base64 编码的 URI 列表。URI 支持 `ss://`、`anytls://`、`socks5://`（或 `socks://`）、`hysteria2://`（或 `hy2://`）、TUIC v5 的 `tuic://`、`vless://` 和 `trojan://`。VLESS 和 Trojan 支持 TCP、WS、gRPC、HTTP/H2 以及 TLS/Reality；Trojan 默认启用 TLS，只有明确设置 `security=none` 才会关闭；明文模式会暴露认证和流量，仅应在理解提供方组网时使用。不支持的加密、安全模式、传输或 URI 参数会明确报错，不会静默丢弃。
 
 HTTP CONNECT 和 HTTPS CONNECT 代理自动识别，无需勾选：支持明文的 `http(s)://用户名:密码@主机:端口/#名称`，以及 `http(s)://Base64(用户名:密码@主机:端口/#名称)`。没有认证信息但带显式端口的明文地址也作为代理候选解析；普通或无法确认用途的网页链接跳过，不递归访问。Base64 解码保留原始大小写，并恢复中文节点名。成功解析不代表连通性已经验证。
 

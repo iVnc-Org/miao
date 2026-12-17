@@ -32,7 +32,7 @@ socks_listen: 127.0.0.1  # 可选：覆盖本机 SOCKS5 监听地址，默认 12
 socks_port: 2080  # 可选：覆盖本机 SOCKS5 端口，默认监听 127.0.0.1:1080
 mode: global  # global | process | pool，三种模式互斥
 
-# 订阅链接（支持 Clash.Meta YAML，以及 SS、AnyTLS、SOCKS5、Hysteria2、TUIC、VLESS URI 列表）
+# 订阅链接（支持 Clash.Meta YAML，以及 SS、AnyTLS、SOCKS5、Hysteria2、TUIC、VLESS、Trojan URI 列表）
 subs:
   - "https://your-subscription-url"
 

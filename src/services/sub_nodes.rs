@@ -12,7 +12,7 @@ use crate::state::AppState;
 
 const SUB_NODES_FILE: &str = "sub_nodes.json";
 const SUB_NODES_SCHEMA_VERSION: u32 = 1;
-pub const SUBSCRIPTION_PARSER_VERSION: u32 = 2;
+pub const SUBSCRIPTION_PARSER_VERSION: u32 = 3;
 pub const LOCAL_SUBSCRIPTION_PREFIX: &str = "content://";
 
 pub fn is_local_subscription(url: &str) -> bool {
@@ -416,7 +416,7 @@ mod tests {
         store.record_local_success(
             source,
             Some("Ghelper".into()),
-            format!("https://{encoded}\nhy2://secret@example.com?fastopen=1#HY"),
+            format!("https://{encoded}\nhy2://secret@example.com?fastopen=1#HY\ntrojan://secret@example.com:9443?security=tls&type=tcp#Trojan"),
             vec![node("garbled")],
             None,
         );
@@ -450,9 +450,11 @@ mod tests {
         assert!(migrate_local_store(&mut store));
         let migrated = &store.subs[source];
         assert_eq!(migrated.name.as_deref(), Some("Ghelper"));
-        assert_eq!(migrated.nodes.len(), 2);
+        assert_eq!(migrated.nodes.len(), 3);
         assert_eq!(migrated.nodes[0].name, "香港");
         assert_eq!(migrated.nodes[0].outbound["username"], "User");
+        assert_eq!(migrated.nodes[2].name, "Trojan");
+        assert_eq!(migrated.nodes[2].outbound["type"], "trojan");
         assert!(migrated.parse_warning.is_none());
         assert_eq!(migrated.parse_details.len(), 1);
         assert_eq!(migrated.parser_version, SUBSCRIPTION_PARSER_VERSION);

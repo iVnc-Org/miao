@@ -244,6 +244,7 @@ fn parse_uri_node(uri: &str) -> AppResult<Option<(String, serde_json::Value)>> {
         "hy2://",
         "tuic://",
         "vless://",
+        "trojan://",
         "http://",
         "https://",
     ] {
@@ -1275,6 +1276,81 @@ proxies:
     }
 
     #[test]
+    fn trojan_uri_parses_base64_tcp_tls_and_none_security() {
+        let input = concat!(
+            "trojan://p%40ss@example.com:9443?security=tls&type=tcp&sni=edge.example.com&peer=edge.example.com&allowInsecure=0#Trojan%20TCP\n",
+            "Trojan://second-secret@example.com:443?security=none#NoTLS\n",
+        );
+
+        let parsed = parse_uri_subscription(&general_purpose::STANDARD.encode(input)).unwrap();
+
+        assert_eq!(parsed.total_count, 2);
+        assert_eq!(parsed.nodes.len(), 2);
+        assert_eq!(parsed.unsupported_count, 0);
+        assert!(parsed.errors.is_empty());
+
+        let (name, outbound) = &parsed.nodes[0];
+        assert_eq!(name, "Trojan TCP");
+        assert_eq!(outbound["type"], "trojan");
+        assert_eq!(outbound["tag"], "Trojan TCP");
+        assert_eq!(outbound["server"], "example.com");
+        assert_eq!(outbound["server_port"], 9443);
+        assert_eq!(outbound["password"], "p@ss");
+        assert_eq!(outbound["tls"]["enabled"], true);
+        assert_eq!(outbound["tls"]["server_name"], "edge.example.com");
+        assert_eq!(outbound["tls"]["insecure"], false);
+        assert!(outbound.get("transport").is_none());
+
+        let (name, outbound) = &parsed.nodes[1];
+        assert_eq!(name, "NoTLS");
+        assert_eq!(outbound["password"], "second-secret");
+        assert!(outbound.get("tls").is_none());
+    }
+
+    #[test]
+    fn trojan_uri_tls_reality_fingerprint_and_alpn() {
+        let uri = concat!(
+            "trojan://secret@example.com:443?security=reality",
+            "&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "&sid=abcd&fp=chrome&sni=edge.example.com&alpn=h2,http/1.1#Reality"
+        );
+
+        let parsed = parse_uri_subscription(uri).unwrap();
+
+        assert!(parsed.errors.is_empty());
+        let outbound = &parsed.nodes[0].1;
+        assert_eq!(outbound["tls"]["server_name"], "edge.example.com");
+        assert_eq!(outbound["tls"]["alpn"], json!(["h2", "http/1.1"]));
+        assert_eq!(outbound["tls"]["utls"]["fingerprint"], "chrome");
+        assert_eq!(outbound["tls"]["reality"]["enabled"], true);
+        assert_eq!(outbound["tls"]["reality"]["short_id"], "abcd");
+    }
+
+    #[test]
+    fn trojan_uri_transports_reuse_yaml_mapping() {
+        for (query, expected) in [
+            (
+                "type=ws&path=%2Fproxy&host=cdn.example.com",
+                json!({"type":"ws","path":"/proxy","headers":{"Host":"cdn.example.com"}}),
+            ),
+            (
+                "type=grpc&serviceName=test&mode=gun",
+                json!({"type":"grpc","service_name":"test"}),
+            ),
+            (
+                "type=h2&path=%2Fproxy&host=cdn.example.com",
+                json!({"type":"http","path":"/proxy","host":["cdn.example.com"]}),
+            ),
+        ] {
+            let uri = format!("trojan://secret@example.com:443?{query}");
+            let parsed = parse_uri_subscription(&uri).unwrap();
+            assert!(parsed.errors.is_empty());
+            assert_eq!(parsed.nodes[0].1["transport"], expected);
+            assert_eq!(parsed.nodes[0].1["tls"]["enabled"], true);
+        }
+    }
+
+    #[test]
     fn invalid_extended_uris_report_line_numbers_without_secrets() {
         let invalid = [
             "socks5://user:private-secret@example.com:0",
@@ -1284,6 +1360,13 @@ proxies:
             "vless://123e4567-e89b-12d3-a456-426614174000@example.com:443?type=xhttp&token=private-secret",
             "vless://123e4567-e89b-12d3-a456-426614174000@example.com:443?encryption=private-secret",
             "vless://123e4567-e89b-12d3-a456-426614174000@example.com:443?security=reality&pbk=private-secret&fp=chrome",
+            "trojan://@example.com:443",
+            "trojan://private-secret:extra@example.com:443",
+            "trojan://private-secret@example.com:443?unknown=private-secret",
+            "trojan://private-secret@example.com:443?security=none&sni=example.com",
+            "trojan://private-secret@example.com:443?security=tls&pbk=private-secret",
+            "trojan://private-secret@example.com:443?security=reality&pbk=private-secret&fp=chrome",
+            "trojan://private-secret@example.com:443?type=xhttp",
             "hy2://private-secret@example.com:443?insecure=1&allow_insecure=0",
             "hy2://private-secret@example.com:443?insecure=1&insecure=0",
         ];
@@ -1317,6 +1400,12 @@ proxies:
             "vless://123e4567-e89b-12d3-a456-426614174000@example.com:443?packetEncoding=xudp&packet_encoding=packetaddr",
             "http://example.com:8080?insecure=1",
             "vless://123e4567-e89b-12d3-a456-426614174000@example.com:443?type=tcp&path=%2Fignored",
+            "trojan://secret@example.com:443?allowInsecure=maybe",
+            "trojan://secret@example.com:443?sni=a&peer=b",
+            "trojan://secret@example.com:443?type=tcp&path=%2Fignored",
+            "trojan://secret@example.com:443?type=tcp&headerType=http",
+            "trojan://secret@example.com:443?type=ws&serviceName=wrong-transport",
+            "trojan://secret@example.com:443?type=grpc&mode=multi",
         ] {
             let result = parse_uri_subscription(uri).unwrap();
             assert!(result.nodes.is_empty(), "invalid URI accepted");

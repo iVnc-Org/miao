@@ -32,7 +32,7 @@ MIAO_TEST_SING_BOX="$PWD/embedded/sing-box-amd64" \
 
 Python 部署测试隔离路径与系统命令，不访问真实 VPS，可由普通用户运行。夹具只模拟临时目录中的 root 属主，保留真实文件类型和权限检查；覆盖锁竞争、超时、复用、错误属主和危险权限。
 
-可在准备好前端和 `embedded/` 资源后运行 `cargo test`。额外的本地连接测试需要 `openssl`，仅启动回环地址上的临时服务，覆盖 SOCKS5、HTTPS CONNECT、Hysteria2、TUIC 和 VLESS Reality：
+可在准备好前端和 `embedded/` 资源后运行 `cargo test`。额外的本地连接测试需要 `openssl`，仅启动回环地址上的临时服务，覆盖 SOCKS5、HTTPS CONNECT、Hysteria2、TUIC、Trojan 和 VLESS Reality：
 
 ```bash
 MIAO_TEST_SING_BOX="$PWD/embedded/sing-box-amd64" cargo test -- --include-ignored --skip private_subscription_acceptance
