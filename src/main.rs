@@ -21,13 +21,9 @@ use tracing::{error, info, warn};
 
 use models::{Config, ProxyMode, DEFAULT_PORT, DEFAULT_SOCKS_LISTEN, DEFAULT_SOCKS_PORT};
 use services::{
-    config::{
-        gen_config, migrate_legacy_subscription_nodes, restore_config_from_cache,
-        save_config_cache, save_config_to, SubFetchPolicy,
-    },
-    proxy::restore_last_proxy,
-    runtime::{load_runtime_state_report, save_running_state},
-    singbox::{extract_sing_box, start_sing_internal, stop_sing_internal},
+    config::{migrate_legacy_subscription_nodes, save_config_to},
+    runtime::load_runtime_state_report,
+    singbox::{extract_sing_box, stop_sing_internal},
     sub_nodes::hydrate_sub_status,
 };
 use state::AppState;
@@ -530,8 +526,9 @@ async fn main() -> AppResult<()> {
     if let Err(error) = migrate_legacy_subscription_nodes(&config).await {
         warn!(error = %error, "Failed to import subscription nodes from legacy config cache");
     }
-    let (runtime_state, runtime_warning) = load_runtime_state_report().await;
-    if let Some(warning) = runtime_warning {
+    let runtime_report = load_runtime_state_report().await;
+    let runtime_state = runtime_report.state;
+    if let Some(warning) = runtime_report.warning.clone() {
         migration_warning = Some(match migration_warning {
             Some(previous) => format!("{previous}; {warning}"),
             None => warning,
@@ -562,11 +559,13 @@ async fn main() -> AppResult<()> {
     let mut app_state = AppState::with_embedding(config.clone(), config_path, embedding::enabled())
         .map_err(|e| AppError::context("Failed to create HTTP client", e))?;
     app_state.no_password = cli_options.no_password;
+    services::runtime::initialize_wanted_state(&app_state, runtime_report).await;
     let app_state = Arc::new(app_state);
     *app_state.config_warning.lock().await = migration_warning.clone();
     let state_for_init = app_state.clone();
     services::version::watch_upgrade_recovery(app_state.clone());
     tokio::spawn(services::failover::run(app_state.clone()));
+    services::supervisor::spawn(app_state.clone());
 
     // Start web server immediately so the panel is accessible during initialization
     let app = router::build_router(app_state.clone());
@@ -588,7 +587,7 @@ async fn main() -> AppResult<()> {
 
     services::vps::recover_jobs(&app_state).await;
     if cli_options.no_start {
-        save_running_state(false).await?;
+        services::runtime::record_no_start(&app_state).await?;
     }
     let requested_mode = cli_options.mode;
     let no_start = cli_options.no_start;
@@ -672,102 +671,19 @@ async fn main() -> AppResult<()> {
         let epoch = state_for_init
             .runtime_epoch
             .load(std::sync::atomic::Ordering::SeqCst);
-        if let Err(error) =
-            services::routing::prepare_host(&state_for_init, config.mode, epoch).await
+        match services::startup::start_from_cache_or_bootstrap(
+            &state_for_init,
+            epoch,
+            migration_warning.clone(),
+            true,
+        )
+        .await
         {
-            if services::routing::is_current(&state_for_init, epoch) {
-                services::routing::status(
-                    &state_for_init,
-                    services::routing::RuntimePhase::Failed,
-                    None,
-                    Some(error.to_string()),
-                );
-            }
-            state_for_init
-                .initializing
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            return;
-        }
-        let config_update = state_for_init.config_update.lock().await;
-        if services::routing::check_current(&state_for_init, epoch).is_err() {
-            state_for_init
-                .initializing
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            return;
-        }
-        let config = state_for_init.config.read().await.clone();
-        info!("Preparing initial sing-box config...");
-        match restore_config_from_cache(&config, &state_for_init).await {
-            Ok(_) => {
-                info!("Using cached config for initial startup");
-                *state_for_init.config_source.lock().await = Some("cache".to_string());
-                *state_for_init.config_warning.lock().await =
-                    Some("当前使用上次成功生成的缓存配置，订阅未在启动时自动刷新".to_string());
-            }
-            Err(cache_err) => {
-                info!(error = %cache_err, "No matching config cache available, generating config");
-                // 开机自启不主动刷订阅：链接几分钟就失效，抓也是白抓。
-                // 只有节点缓存彻底为空时才做一次首装抓取。
-                match gen_config(&config, &state_for_init, SubFetchPolicy::CacheOrBootstrap).await {
-                    Ok(outcome) => {
-                        if outcome.has_sub_nodes() || config.subs.is_empty() {
-                            save_config_cache(&config).await;
-                        } else if !config.subs.is_empty() {
-                            *state_for_init.config_warning.lock().await =
-                                Some("订阅节点缓存为空，请点击刷新订阅".to_string());
-                        }
-                        *state_for_init.config_source.lock().await = Some("generated".to_string());
-                        if outcome.has_sub_nodes() || config.subs.is_empty() {
-                            *state_for_init.config_warning.lock().await = migration_warning.clone();
-                        }
-                    }
-                    Err(e) => {
-                        error!(error = %e, "Failed to generate config");
-                        if services::routing::is_current(&state_for_init, epoch) {
-                            services::routing::status(
-                                &state_for_init,
-                                services::routing::RuntimePhase::Failed,
-                                None,
-                                Some(e.to_string()),
-                            );
-                        }
-                        *state_for_init.config_warning.lock().await =
-                            Some("无法生成配置且无匹配缓存，请添加有效订阅或手动节点".to_string());
-                        state_for_init
-                            .initializing
-                            .store(false, std::sync::atomic::Ordering::Relaxed);
-                        return;
-                    }
-                }
+            Ok(()) => {}
+            Err(error) => {
+                error!("Failed to start sing-box: {}", error);
             }
         }
-
-        if state_for_init
-            .startup_cancelled
-            .load(std::sync::atomic::Ordering::SeqCst)
-            || state_for_init
-                .shutting_down
-                .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            state_for_init
-                .initializing
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            return;
-        }
-        match start_sing_internal(&state_for_init).await {
-            Ok(_) => {
-                info!("sing-box started successfully");
-                if let Err(e) = save_running_state(true).await {
-                    error!(error = %e, "Failed to save runtime state after startup");
-                }
-                save_config_cache(&config).await;
-                // Restore under the configuration lock so a delayed task cannot
-                // overwrite a newer CLI or web node selection.
-                restore_last_proxy(&state_for_init).await;
-            }
-            Err(e) => error!("Failed to start sing-box: {}", e),
-        }
-        drop(config_update);
         state_for_init
             .initializing
             .store(false, std::sync::atomic::Ordering::Relaxed);

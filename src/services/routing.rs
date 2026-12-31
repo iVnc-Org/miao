@@ -60,6 +60,8 @@ pub struct RuntimeStatus {
     pub routing: Option<RoutingPlan>,
     pub error: Option<String>,
     pub dns: Option<super::openwrt_dns::DnsStatus>,
+    #[serde(skip)]
+    pub phase_epoch: Option<u64>,
 }
 
 pub fn supersede(state: &AppState) -> u64 {
@@ -106,11 +108,25 @@ pub fn status(
     plan: Option<RoutingPlan>,
     error: Option<String>,
 ) {
+    status_with_epoch(state, phase, plan, error, None);
+}
+
+pub fn status_with_epoch(
+    state: &AppState,
+    phase: RuntimePhase,
+    plan: Option<RoutingPlan>,
+    error: Option<String>,
+    epoch: Option<u64>,
+) {
     let mut status = state
         .runtime_status
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     status.phase = phase;
+    status.phase_epoch = match phase {
+        RuntimePhase::Preparing | RuntimePhase::Starting => epoch,
+        _ => None,
+    };
     if let Some(plan) = plan {
         status.routing = Some(plan);
     }
@@ -362,7 +378,7 @@ pub async fn prepare_host(state: &Arc<AppState>, mode: ProxyMode, epoch: u64) ->
     }
     super::openwrt::check_net_admin()?;
     if !super::singbox::sing_box_is_running(state).await {
-        status(state, RuntimePhase::Preparing, None, None);
+        status_with_epoch(state, RuntimePhase::Preparing, None, None, Some(epoch));
     }
     let work = super::openwrt::prepare_tun();
     tokio::pin!(work);

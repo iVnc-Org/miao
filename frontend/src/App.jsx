@@ -267,9 +267,9 @@ export default function App() {
     await Promise.all(tasks)
   }, [fetchNodeInventory, fetchPoolEndpoints, fetchProxies, status.mode, status.running])
 
-  const handleToggleService = useCallback(async () => {
+  const performServiceAction = useCallback(async (action) => {
     try {
-      if (status.running || loadingAction === 'start' || ['preparing', 'starting'].includes(status.runtime?.phase)) {
+      if (action === 'stop') {
         await apiCall('service/stop', { method: 'POST' }, 'stop')
         showToast(t('toast.serviceStopped'), 'success')
       } else {
@@ -285,9 +285,6 @@ export default function App() {
       else showToast(error.message, 'error')
     }
   }, [
-    status.running,
-    status.runtime?.phase,
-    loadingAction,
     status.mode,
     apiCall,
     fetchStatus,
@@ -296,6 +293,24 @@ export default function App() {
     fetchProxies,
     showToast,
     t,
+  ])
+
+  const handleStartService = useCallback(async () => {
+    await performServiceAction('start')
+  }, [performServiceAction])
+
+  const handleToggleService = useCallback(async () => {
+    const shouldStop = status.running
+      || loadingAction === 'start'
+      || ['preparing', 'starting'].includes(status.runtime?.phase)
+      || ['waiting', 'starting'].includes(status.recovery?.state)
+    await performServiceAction(shouldStop ? 'stop' : 'start')
+  }, [
+    status.running,
+    status.runtime?.phase,
+    status.recovery?.state,
+    loadingAction,
+    performServiceAction,
   ])
 
   const applyProxyMode = useCallback(async (nextMode) => {
@@ -799,6 +814,7 @@ export default function App() {
           traffic={traffic} 
           loadingAction={loadingAction} 
           onToggleService={handleToggleService} 
+          onRetryNow={handleStartService}
           onSetMode={handleSetMode}
           onOpenConnections={handleOpenConnections}
         />

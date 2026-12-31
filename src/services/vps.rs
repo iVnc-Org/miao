@@ -558,7 +558,7 @@ async fn run_job(
                 })?;
                 job.tag = Some(tag);
                 if req.start_on_commit
-                    && crate::services::runtime::load_runtime_state().await.running
+                    && crate::services::runtime::wanted_state(state).await.running
                     && !crate::services::singbox::sing_box_is_running(state).await
                 {
                     let epoch = state.runtime_epoch.load(Ordering::SeqCst);
@@ -568,7 +568,7 @@ async fn run_job(
                     if prepared.is_ok()
                         && crate::services::routing::is_current(state, epoch)
                         && !state.shutting_down.load(Ordering::SeqCst)
-                        && crate::services::runtime::load_runtime_state().await.running
+                        && crate::services::runtime::wanted_state(state).await.running
                         && !crate::services::singbox::sing_box_is_running(state).await
                     {
                         if let Err(error) =

@@ -72,6 +72,7 @@ pub struct StatusData {
     pub warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_source: Option<String>,
+    pub recovery: crate::services::supervisor::RecoveryStatus,
 }
 
 #[derive(Serialize, Clone)]

@@ -262,7 +262,13 @@ pub async fn start_sing_internal(state: &Arc<AppState>) -> AppResult<()> {
     let result = async {
         for attempt in 0..2 {
             routing::check_current(state, epoch)?;
-            routing::status(state, RuntimePhase::Starting, Some(plan.clone()), None);
+            routing::status_with_epoch(
+                state,
+                RuntimePhase::Starting,
+                Some(plan.clone()),
+                None,
+                Some(epoch),
+            );
             validate_sing_box_config().await?;
             routing::check_current(state, epoch)?;
             let tun = config["inbounds"]
@@ -406,6 +412,124 @@ pub async fn start_sing_internal(state: &Arc<AppState>) -> AppResult<()> {
     result
 }
 
+fn strip_ansi(text: &str) -> String {
+    let ansi = regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid ANSI regex");
+    ansi.replace_all(text, "").into_owned()
+}
+
+fn useful_core_line(output: &str, include_error: bool) -> Option<String> {
+    let stripped = strip_ansi(output);
+    let lines = stripped
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+
+    let crash = lines.iter().find_map(|line| {
+        line.find("panic:")
+            .or_else(|| line.find("fatal error:"))
+            .map(|start| &line[start..])
+    });
+    let line = if let Some(crash) = crash {
+        crash
+    } else {
+        let mut keys = vec!["FATAL", "PANIC", "SIGSEGV"];
+        if include_error {
+            keys.push("ERROR");
+        }
+        lines.iter().rev().find_map(|line| {
+            let upper = line.to_ascii_uppercase();
+            keys.iter()
+                .filter_map(|key| upper.find(key))
+                .min()
+                .map(|start| &line[start..])
+        })?
+    };
+
+    let mut useful = line.trim().to_string();
+    if let Ok(prefix) = regex::Regex::new(r"^(?:FATAL|PANIC|ERROR)(?:\[[^\]]*\])?\s*:?\s*") {
+        useful = prefix.replace(&useful, "").into_owned();
+    }
+    (!useful.is_empty()).then(|| useful.chars().take(300).collect())
+}
+
+fn signal_name(signal: i32) -> Option<&'static str> {
+    match signal {
+        1 => Some("SIGHUP"),
+        2 => Some("SIGINT"),
+        3 => Some("SIGQUIT"),
+        6 => Some("SIGABRT"),
+        9 => Some("SIGKILL"),
+        11 => Some("SIGSEGV"),
+        13 => Some("SIGPIPE"),
+        15 => Some("SIGTERM"),
+        _ => None,
+    }
+}
+
+fn exit_status_text(exit: &std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(exit) {
+        return match signal_name(signal) {
+            Some(name) => format!("signal {signal} ({name})"),
+            None => format!("signal {signal}"),
+        };
+    }
+    match exit.code() {
+        Some(code) => format!("code {code}"),
+        None => "unknown exit".to_string(),
+    }
+}
+
+fn append_useful_line(mut reason: String, output: &str, include_error: bool) -> String {
+    if let Some(line) = useful_core_line(output, include_error) {
+        reason.push_str(": ");
+        reason.push_str(&line);
+    }
+    reason
+}
+
+fn startup_exit_error(exit: &std::process::ExitStatus, output: &str) -> String {
+    #[cfg(unix)]
+    if std::os::unix::process::ExitStatusExt::signal(exit).is_some() {
+        return append_useful_line(
+            format!(
+                "sing-box exited during startup with {}",
+                exit_status_text(exit)
+            ),
+            output,
+            true,
+        );
+    }
+    append_useful_line(
+        format!(
+            "sing-box exited during startup with code {}",
+            exit.code().unwrap_or(-1)
+        ),
+        output,
+        true,
+    )
+}
+
+fn core_exit_error(
+    exit: &std::process::ExitStatus,
+    output: &str,
+    cleanup_errors: &[String],
+) -> String {
+    let mut reason = append_useful_line(
+        format!("CORE_EXITED: {}", exit_status_text(exit)),
+        output,
+        false,
+    );
+    if !cleanup_errors.is_empty() {
+        reason.push_str(&format!(
+            "; network cleanup failed: {}",
+            cleanup_errors.join("; ")
+        ));
+    }
+    reason
+}
+
 fn known_nft_failure(details: &str) -> bool {
     (details.contains("auto-redirect: missing nftables support")
         || details.contains("setup nftables"))
@@ -417,6 +541,13 @@ fn known_nft_failure(details: &str) -> bool {
         ]
         .iter()
         .any(|message| details.contains(message))
+}
+
+fn ready_timeout_error(output: &str) -> String {
+    let detail = useful_core_line(output, true)
+        .map(|line| format!(": {line}"))
+        .unwrap_or_default();
+    format!("READY_TIMEOUT: core data plane did not become ready within 8 seconds{detail}")
 }
 
 async fn wait_for_ready(
@@ -453,11 +584,7 @@ async fn wait_for_ready(
             if let Some(exit) = process.child.try_wait()? {
                 drop(slot);
                 sleep(Duration::from_millis(25)).await;
-                return Err(AppError::message(format!(
-                    "sing-box exited during startup with code {}: {}",
-                    exit.code().unwrap_or(-1),
-                    output.text()
-                )));
+                return Err(AppError::message(startup_exit_error(&exit, &output.text())));
             }
         }
         let started = output.started.load(Ordering::SeqCst);
@@ -524,10 +651,7 @@ async fn wait_for_ready(
             consecutive = 0;
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(AppError::message(format!(
-                "READY_TIMEOUT: core data plane did not become ready within 8 seconds: {}",
-                output.text()
-            )));
+            return Err(AppError::message(ready_timeout_error(&output.text())));
         }
         sleep(Duration::from_millis(75)).await;
     }
@@ -596,21 +720,13 @@ fn watch_child(state: &Arc<AppState>, _epoch: u64, pid: u32) {
                         .phase
                         == RuntimePhase::Ready
                 {
-                    routing::status(
-                        &state,
-                        RuntimePhase::Failed,
-                        None,
-                        Some(format!(
-                            "CORE_EXITED: code {}: {}{}",
-                            exit.code().unwrap_or(-1),
-                            process.output.text(),
-                            if cleanup_errors.is_empty() {
-                                String::new()
-                            } else {
-                                format!("; network cleanup failed: {}", cleanup_errors.join("; "))
-                            }
-                        )),
-                    );
+                    let reason = core_exit_error(&exit, &process.output.text(), &cleanup_errors);
+                    #[cfg(unix)]
+                    let signal = std::os::unix::process::ExitStatusExt::signal(&exit);
+                    #[cfg(not(unix))]
+                    let signal = None;
+                    super::supervisor::note_unexpected_exit(&state, signal, reason.clone());
+                    routing::status(&state, RuntimePhase::Failed, None, Some(reason));
                 }
                 break;
             }
@@ -721,7 +837,10 @@ async fn stop_locked(state: &Arc<AppState>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{startup_output_details, sync_embedded_file};
+    use super::{
+        exit_status_text, ready_timeout_error, startup_output_details, sync_embedded_file,
+        useful_core_line,
+    };
 
     #[test]
     fn only_unsupported_nftables_failures_allow_automatic_retry() {
@@ -769,6 +888,93 @@ mod tests {
             0o755
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn exit_status(raw: i32) -> std::process::ExitStatus {
+        std::os::unix::process::ExitStatusExt::from_raw(raw)
+    }
+
+    #[test]
+    fn core_reason_strips_colour_timestamp_and_uses_the_last_fatal_line() {
+        let output = "+0000 2025-01-01 00:00:00 INFO started\n+0000 2025-01-01 00:00:01 \x1b[31mFATAL[0000]\x1b[0m listen tcp: address already in use\nordinary shutdown line\n";
+        assert_eq!(
+            useful_core_line(output, false).as_deref(),
+            Some("listen tcp: address already in use")
+        );
+    }
+
+    #[test]
+    fn core_reason_reports_panic_and_empty_output_truthfully() {
+        assert_eq!(
+            useful_core_line(
+                "goroutine 1\npanic: runtime error: invalid memory address\n",
+                false
+            ),
+            Some("panic: runtime error: invalid memory address".to_string())
+        );
+        assert_eq!(useful_core_line("INFO only\n", false), None);
+        assert_eq!(useful_core_line("", false), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_reason_reports_signals_by_name() {
+        let status = exit_status(9);
+        assert!(exit_status_text(&status).contains("signal 9 (SIGKILL)"));
+    }
+
+    #[test]
+    fn core_reason_limits_multibyte_text_to_300_characters_on_a_boundary() {
+        let long = "核心配置错误".repeat(60);
+        let line = useful_core_line(&format!("ERROR {long}"), true).unwrap();
+        assert_eq!(line.chars().count(), 300);
+        assert_eq!(line, "核心配置错误".repeat(50));
+    }
+
+    #[test]
+    fn core_reason_avoids_connection_errors_and_prefers_the_first_go_crash_line() {
+        let output = "ERROR connection: download: i/o timeout\npanic: runtime error: index out of range\ngoroutine 3\n[signal SIGSEGV: segmentation violation]\n";
+        assert_eq!(
+            useful_core_line(output, false).as_deref(),
+            Some("panic: runtime error: index out of range")
+        );
+        assert_eq!(
+            useful_core_line("ERROR connection: download: i/o timeout\n", true).as_deref(),
+            Some("connection: download: i/o timeout")
+        );
+        assert_eq!(
+            useful_core_line("ERROR connection: download: i/o timeout\n", false),
+            None
+        );
+    }
+
+    #[test]
+    fn core_reason_unicode_before_a_keyword_cannot_shift_the_offset() {
+        assert_eq!(
+            useful_core_line("ßŉ prefix FATAL bad configuration", false).as_deref(),
+            Some("bad configuration")
+        );
+        assert_eq!(
+            useful_core_line("ßŉ prefix ERROR bad configuration", true).as_deref(),
+            Some("bad configuration")
+        );
+    }
+
+    #[test]
+    fn ready_timeout_uses_only_the_useful_core_line() {
+        let raw_noise = "INFO noise\n".repeat(1000);
+        let reason = ready_timeout_error(&format!(
+            "{raw_noise}+0000 \x1b[31mERROR\x1b[0m listen tcp: address already in use\n"
+        ));
+        assert_eq!(
+            reason,
+            "READY_TIMEOUT: core data plane did not become ready within 8 seconds: listen tcp: address already in use"
+        );
+        assert_eq!(
+            ready_timeout_error(&raw_noise),
+            "READY_TIMEOUT: core data plane did not become ready within 8 seconds"
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub struct AppState {
     pub config: RwLock<Config>, // 使用 RwLock 支持并发读
     pub config_path: PathBuf,
     pub config_update: Mutex<()>,
+    pub wanted_state: Mutex<crate::services::runtime::WantedState>,
     pub sing_process: Mutex<Option<SingBoxProcess>>,
     pub sing_lifecycle: Mutex<()>,
     pub sub_status: Mutex<HashMap<String, SubStatus>>,
@@ -32,6 +33,7 @@ pub struct AppState {
     /// Superseding requests cancel pending preparation/activation without waiting for I/O locks.
     pub runtime_epoch: AtomicU64,
     pub runtime_status: StdMutex<crate::services::routing::RuntimeStatus>,
+    pub recovery: StdMutex<crate::services::supervisor::RecoveryRuntime>,
     pub vps_progress: tokio::sync::broadcast::Sender<crate::services::vps::Job>,
     pub upgrading: AtomicBool, // 防止并发升级
     pub upgrade_attempt: AtomicU64,
@@ -95,6 +97,7 @@ impl AppState {
             config: RwLock::new(config),
             config_path,
             config_update: Mutex::new(()),
+            wanted_state: Mutex::new(crate::services::runtime::WantedState::default()),
             sing_process: Mutex::new(None),
             sing_lifecycle: Mutex::new(()),
             sub_status: Mutex::new(HashMap::new()),
@@ -111,6 +114,7 @@ impl AppState {
             startup_cancelled: AtomicBool::new(false),
             runtime_epoch: AtomicU64::new(0),
             runtime_status: StdMutex::new(crate::services::routing::RuntimeStatus::default()),
+            recovery: StdMutex::new(crate::services::supervisor::RecoveryRuntime::default()),
             vps_progress: tokio::sync::broadcast::channel(128).0,
             upgrading: AtomicBool::new(false),
             upgrade_attempt: AtomicU64::new(0),

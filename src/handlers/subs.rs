@@ -7,9 +7,9 @@ use crate::models::{
 };
 use crate::responses::{status_error, success, success_no_data, HandlerResult};
 use crate::services::{
-    config::{
-        apply_config_change, fetch_subscription_nodes, regenerate_and_restart, SubFetchPolicy,
-    },
+    config::{apply_persistent_config_change, fetch_subscription_nodes, SubFetchPolicy},
+    runtime,
+    singbox::sing_box_is_running,
     sub_nodes::{
         hydrate_sub_status, is_local_subscription, load_sub_nodes, save_sub_nodes, StoredNode,
         LOCAL_SUBSCRIPTION_PREFIX,
@@ -18,6 +18,35 @@ use crate::services::{
 };
 use crate::state::AppState;
 use crate::validation::Validator;
+
+async fn subscription_change_should_start(
+    state: &Arc<AppState>,
+    old_config: &crate::models::Config,
+) -> (bool, bool) {
+    let was_running = sing_box_is_running(state).await;
+    if was_running {
+        return (true, true);
+    }
+    (
+        old_config.subs.is_empty()
+            && old_config.nodes.is_empty()
+            && !runtime::wanted_state(state).await.user_stopped,
+        false,
+    )
+}
+
+async fn record_successful_subscription_start(
+    state: &Arc<AppState>,
+    epoch: u64,
+) -> Result<(), crate::error::AppError> {
+    match runtime::record_running_if_current(state, epoch).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(crate::error::AppError::message(
+            "START_CANCELLED: service stop superseded startup",
+        )),
+        Err(error) => Err(error),
+    }
+}
 
 const MAX_PASTED_SUBSCRIPTION_BYTES: usize = 1024 * 1024;
 const MAX_SUBSCRIPTION_NAME_CHARS: usize = 80;
@@ -70,16 +99,28 @@ pub async fn add_sub(
     let added = req.url.clone();
     new_config.subs.push(req.url);
 
+    let (should_start, was_running) = subscription_change_should_start(&state, &old_config).await;
     // 首次导入：只抓这一个新链接，别顺手把其它订阅也刷一遍——那些链接多半已经过期。
-    match apply_config_change(
+    match apply_persistent_config_change(
         &state,
         &old_config,
         &new_config,
+        should_start,
         SubFetchPolicy::FetchOnly(vec![added]),
     )
     .await
     {
-        Ok(_) => Ok(success_no_data("Subscription added and sing-box restarted")),
+        Ok(_) if should_start => {
+            if let Err(error) = record_successful_subscription_start(&state, epoch).await {
+                return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, error));
+            }
+            if was_running {
+                Ok(success_no_data("Subscription added and sing-box restarted"))
+            } else {
+                Ok(success_no_data("Subscription added and sing-box started"))
+            }
+        }
+        Ok(_) => Ok(success_no_data("Subscription added")),
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -178,8 +219,15 @@ pub async fn add_sub_content(
 
     let mut new_config = old_config.clone();
     new_config.subs.push(source.clone());
-    if let Err(apply_error) =
-        apply_config_change(&state, &old_config, &new_config, SubFetchPolicy::CacheOnly).await
+    let (should_start, was_running) = subscription_change_should_start(&state, &old_config).await;
+    if let Err(apply_error) = apply_persistent_config_change(
+        &state,
+        &old_config,
+        &new_config,
+        should_start,
+        SubFetchPolicy::CacheOnly,
+    )
+    .await
     {
         if let Err(restore_error) = save_sub_nodes(&previous_store).await {
             return Err(status_error(
@@ -206,6 +254,19 @@ pub async fn add_sub_content(
             details,
         },
     );
+    if should_start {
+        if let Err(error) = record_successful_subscription_start(&state, epoch).await {
+            return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, error));
+        }
+        if was_running {
+            return Ok(success_no_data(
+                "Local subscription added and sing-box restarted",
+            ));
+        }
+        return Ok(success_no_data(
+            "Local subscription added and sing-box started",
+        ));
+    }
     Ok(success_no_data("Local subscription added"))
 }
 
@@ -230,14 +291,33 @@ pub async fn delete_sub(
         ));
     }
 
+    let (should_start, was_running) = subscription_change_should_start(&state, &old_config).await;
     // 删订阅不需要联网：store.retain_urls 会顺带丢掉它的节点。
-    match apply_config_change(&state, &old_config, &new_config, SubFetchPolicy::CacheOnly).await {
+    match apply_persistent_config_change(
+        &state,
+        &old_config,
+        &new_config,
+        should_start,
+        SubFetchPolicy::CacheOnly,
+    )
+    .await
+    {
         Ok(_) if new_config.subs.is_empty() && new_config.nodes.is_empty() => Ok(success_no_data(
             "Subscription deleted; no nodes configured, sing-box stopped",
         )),
-        Ok(_) => Ok(success_no_data(
-            "Subscription deleted and sing-box restarted",
-        )),
+        Ok(_) if should_start => {
+            if let Err(error) = record_successful_subscription_start(&state, epoch).await {
+                return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, error));
+            }
+            if was_running {
+                Ok(success_no_data(
+                    "Subscription deleted and sing-box restarted",
+                ))
+            } else {
+                Ok(success_no_data("Subscription deleted and sing-box started"))
+            }
+        }
+        Ok(_) => Ok(success_no_data("Subscription deleted")),
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -296,8 +376,15 @@ pub async fn replace_sub(
 
     let mut new_config = old_config.clone();
     new_config.subs[index] = req.new_url.clone();
-    if let Err(apply_error) =
-        apply_config_change(&state, &old_config, &new_config, SubFetchPolicy::CacheOnly).await
+    let (should_start, was_running) = subscription_change_should_start(&state, &old_config).await;
+    if let Err(apply_error) = apply_persistent_config_change(
+        &state,
+        &old_config,
+        &new_config,
+        should_start,
+        SubFetchPolicy::CacheOnly,
+    )
+    .await
     {
         if let Err(restore_error) = save_sub_nodes(&previous_store).await {
             return Err(status_error(
@@ -327,6 +414,19 @@ pub async fn replace_sub(
             details: fetched.details,
         },
     );
+    if should_start {
+        if let Err(error) = record_successful_subscription_start(&state, epoch).await {
+            return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, error));
+        }
+        if was_running {
+            return Ok(success_no_data(
+                "Subscription replaced and sing-box restarted",
+            ));
+        }
+        return Ok(success_no_data(
+            "Subscription replaced and sing-box started",
+        ));
+    }
     Ok(success_no_data("Subscription replaced"))
 }
 
@@ -339,13 +439,43 @@ pub async fn refresh_subs(State(state): State<Arc<AppState>>) -> HandlerResult {
     let config_clone = config.clone();
     drop(config);
 
+    if config_clone.subs.is_empty() && config_clone.nodes.is_empty() {
+        return Err(status_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "No nodes available: all subscriptions failed and no manual nodes configured",
+        ));
+    }
+    // Refreshing subscriptions is not first setup: a stopped core stays stopped.
+    let was_running = sing_box_is_running(&state).await;
     // 唯一会全量联网的路径。链接大概率已经过期，那不是错误：
     // 抓不动就继续用缓存里的节点，只是告诉用户链接失效了。
-    match regenerate_and_restart(&config_clone, &state).await {
-        Ok(outcome) if outcome.any_expired => {
-            Ok(success_no_data("订阅链接已失效，继续使用上次获取的节点"))
+    let result = apply_persistent_config_change(
+        &state,
+        &config_clone,
+        &config_clone,
+        was_running,
+        SubFetchPolicy::FetchAll,
+    )
+    .await;
+    match result {
+        Ok(outcome) => {
+            if was_running {
+                if let Err(error) = record_successful_subscription_start(&state, epoch).await {
+                    return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, error));
+                }
+            }
+            let expired = outcome.any_expired;
+            match (was_running, expired) {
+                (true, true) => Ok(success_no_data(
+                    "订阅链接已失效，继续使用上次获取的节点，sing-box 已重启",
+                )),
+                (true, false) => Ok(success_no_data("订阅已刷新，sing-box 已重启")),
+                (false, true) => Ok(success_no_data(
+                    "订阅链接已失效，继续使用上次获取的节点，代理保持停止",
+                )),
+                (false, false) => Ok(success_no_data("订阅已刷新，代理保持停止")),
+            }
         }
-        Ok(_) => Ok(success_no_data("订阅已刷新")),
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -356,6 +486,96 @@ mod tests {
 
     use super::get_subs;
     use crate::{error::AppError, models::Config, test_support::app_state};
+
+    #[tokio::test]
+    async fn subscription_start_decision_respects_user_stop_and_first_setup() {
+        let empty = Config::default();
+        for change in ["add-url", "add-content", "delete", "replace"] {
+            let state = app_state(Config::default());
+            state.wanted_state.lock().await.state = crate::services::runtime::RuntimeState {
+                running: false,
+                user_stopped: true,
+            };
+            assert_eq!(
+                super::subscription_change_should_start(&state, &empty).await,
+                (false, false),
+                "{change} must not start after an explicit stop"
+            );
+        }
+
+        let state = app_state(Config::default());
+        state.wanted_state.lock().await.state = crate::services::runtime::RuntimeState {
+            running: false,
+            user_stopped: false,
+        };
+        assert_eq!(
+            super::subscription_change_should_start(&state, &empty).await,
+            (true, false)
+        );
+
+        let existing = Config {
+            subs: vec!["https://example.com/sub".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::subscription_change_should_start(&state, &existing).await,
+            (false, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_with_nothing_configured_fails_without_recording_a_start() {
+        use axum::response::IntoResponse;
+        let state = app_state(Config::default());
+        let path =
+            std::env::temp_dir().join(format!("miao-refresh-empty-{}.json", std::process::id()));
+        let _ = tokio::fs::remove_file(&path).await;
+        crate::services::runtime::use_test_path(state.as_ref(), path.clone()).await;
+
+        let response = super::refresh_subs(State(state.clone()))
+            .await
+            .err()
+            .expect("empty refresh must fail")
+            .into_response();
+
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let body = crate::test_support::response_json(response).await;
+        assert_eq!(
+            body["message"].as_str().unwrap(),
+            "No nodes available: all subscriptions failed and no manual nodes configured"
+        );
+        let wanted = crate::services::runtime::wanted_state(&state).await;
+        assert!(!wanted.running);
+        assert!(!wanted.user_stopped);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn first_setup_start_records_running_intent() {
+        let state = app_state(Config::default());
+        let path =
+            std::env::temp_dir().join(format!("miao-sub-first-start-{}.json", std::process::id()));
+        let _ = tokio::fs::remove_file(&path).await;
+        crate::services::runtime::use_test_path(state.as_ref(), path.clone()).await;
+        let epoch = state
+            .runtime_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        super::record_successful_subscription_start(&state, epoch)
+            .await
+            .unwrap();
+        let wanted = crate::services::runtime::wanted_state(&state).await;
+        assert!(wanted.running);
+        assert!(!wanted.user_stopped);
+        let disk: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&path).await.unwrap()).unwrap();
+        assert_eq!(disk["running"], true);
+        assert_eq!(disk["user_stopped"], false);
+        let _ = tokio::fs::remove_file(path).await;
+    }
 
     #[tokio::test]
     async fn content_import_reports_unsupported_protocol_without_mutating_config() {

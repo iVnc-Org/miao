@@ -316,16 +316,9 @@ pub async fn regenerate_and_restart_runtime(
     Ok(outcome)
 }
 
-/// 用户显式点击"刷新订阅"。这是少数几条允许联网的路径之一。
-pub async fn regenerate_and_restart(
-    config: &Config,
-    state: &Arc<AppState>,
-) -> AppResult<GenOutcome> {
-    let outcome = regenerate_and_restart_runtime(config, state, SubFetchPolicy::FetchAll).await?;
-
-    finalize_started_config(config, state, &outcome).await;
-
-    Ok(outcome)
+pub(crate) async fn outcome_from_current_store(config: &Config) -> GenOutcome {
+    let store = load_sub_nodes().await;
+    gen_outcome_from_store(config, &store)
 }
 
 pub async fn finalize_started_config(config: &Config, state: &Arc<AppState>, outcome: &GenOutcome) {
@@ -535,23 +528,61 @@ pub async fn apply_persistent_config_change(
     new_config: &Config,
     restart_if_running: bool,
     policy: SubFetchPolicy,
-) -> AppResult<()> {
+) -> AppResult<GenOutcome> {
     if restart_if_running {
-        return apply_config_change(state, old_config, new_config, policy).await;
+        apply_config_change(state, old_config, new_config, policy).await?;
+        return Ok(outcome_from_current_store(new_config).await);
     }
+    apply_stopped_config_change(state, old_config, new_config, policy).await
+}
 
+async fn rollback_stopped_config_change(
+    old_config: &Config,
+    state: &Arc<AppState>,
+    previous_sub_nodes: &SubNodeStore,
+) -> Option<String> {
+    let store_error = restore_subscription_nodes(previous_sub_nodes)
+        .await
+        .err()
+        .map(|error| format!("subscription cache rollback failed: {error}"));
+    let config_error = restore_previous_stopped_config(old_config, state)
+        .await
+        .err()
+        .map(|error| format!("generated config rollback failed: {error}"));
+    match (store_error, config_error) {
+        (None, None) => None,
+        (store_error, config_error) => Some(
+            [store_error, config_error]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+    }
+}
+
+pub(crate) async fn apply_stopped_config_change(
+    state: &Arc<AppState>,
+    old_config: &Config,
+    new_config: &Config,
+    policy: SubFetchPolicy,
+) -> AppResult<GenOutcome> {
     let persisted_new_config = new_config.clone();
     let previous_sub_nodes = load_sub_nodes().await;
 
     if config_has_no_nodes(new_config) {
-        return apply_no_node_config(
+        apply_no_node_config(
             state,
             old_config,
             persisted_new_config,
             &previous_sub_nodes,
             false,
         )
-        .await;
+        .await?;
+        return Ok(GenOutcome {
+            sub_nodes: 0,
+            any_expired: false,
+        });
     }
 
     match regenerate_without_restart_runtime(new_config, state, policy).await {
@@ -559,34 +590,34 @@ pub async fn apply_persistent_config_change(
             Ok(()) => {
                 *state.config.write().await = persisted_new_config;
                 update_config_warning(new_config, state, &outcome).await;
-                Ok(())
+                Ok(outcome)
             }
             Err(save_err) => {
-                let store_restore = restore_subscription_nodes(&previous_sub_nodes).await;
-                let _ = restore_previous_stopped_config(old_config, state).await;
-                match store_restore {
-                    Ok(()) => Err(AppError::context(
+                let rollback_error =
+                    rollback_stopped_config_change(old_config, state, &previous_sub_nodes).await;
+                match rollback_error {
+                    None => Err(AppError::context(
                         "Failed to persist config change; restored previous stopped config",
                         save_err,
                     )),
-                    Err(store_err) => Err(AppError::message(format!(
-                        "Failed to persist config change: {}. Subscription cache rollback failed: {}",
-                        save_err, store_err
+                    Some(rollback_error) => Err(AppError::message(format!(
+                        "Failed to persist config change: {}. {}",
+                        save_err, rollback_error
                     ))),
                 }
             }
         },
         Err(apply_err) => {
-            let store_restore = restore_subscription_nodes(&previous_sub_nodes).await;
-            let _ = restore_previous_stopped_config(old_config, state).await;
-            match store_restore {
-                Ok(()) => Err(AppError::context(
+            let rollback_error =
+                rollback_stopped_config_change(old_config, state, &previous_sub_nodes).await;
+            match rollback_error {
+                None => Err(AppError::context(
                     "Failed to apply config change; restored previous stopped config",
                     apply_err,
                 )),
-                Err(store_err) => Err(AppError::message(format!(
-                    "Failed to apply config change: {}. Subscription cache rollback failed: {}",
-                    apply_err, store_err
+                Some(rollback_error) => Err(AppError::message(format!(
+                    "Failed to apply config change: {}. {}",
+                    apply_err, rollback_error
                 ))),
             }
         }
