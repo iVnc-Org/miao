@@ -54,6 +54,13 @@ const ProxyTile = memo(function ProxyTile({
   )
 })
 
+function elapsedText(elapsedSecs, t) {
+  const minutes = Math.floor((elapsedSecs || 0) / 60)
+  return minutes < 1
+    ? t('proxy.elapsedUnderMinute')
+    : t('proxy.elapsedMinutes', { minutes })
+}
+
 export function ProxyCard({
   status,
   primaryGroup,
@@ -63,15 +70,39 @@ export function ProxyCard({
   delays,
   testingNodes,
   testingGroup,
+  autoSwitchBusy,
+  showToast,
   onTestDelay,
   onTestGroupDelays,
   onSwitchProxy,
+  onToggleAutoSwitch,
   onOpenAddNode
 }) {
   const { t } = useI18n()
   const currentNodeDelay = primaryGroup?.now ? delays[primaryGroup.now] : undefined
   const isTestingCurrent = primaryGroup?.now ? testingNodes[primaryGroup.now] : false
   const timeoutLabel = t('delay.timeout')
+  const health = status.node_health || {}
+  const autoSwitch = Boolean(health.auto_switch)
+  const nodeCount = primaryGroup?.all?.length || 0
+  const autoSwitchDisabled = Boolean(autoSwitchBusy)
+    || (status.running && !autoSwitch && nodeCount < 2)
+  const healthNode = health.node || primaryGroup?.now || ''
+  const healthActive = health.active || primaryGroup?.now || ''
+  const unhealthy = health.state === 'down' || health.state === 'all_down'
+  let healthMessage = null
+  if (health.state === 'down') {
+    healthMessage = autoSwitch
+      ? t('proxy.healthDownAuto', { node: healthNode })
+      : t(nodeCount < 2 ? 'proxy.healthDownManualOne' : 'proxy.healthDownManual', {
+        node: healthNode,
+        elapsed: elapsedText(health.elapsed_secs, t),
+      })
+  } else if (health.state === 'switched') {
+    healthMessage = t('proxy.healthSwitched', { node: healthNode, active: healthActive })
+  } else if (health.state === 'all_down') {
+    healthMessage = t('proxy.healthAllDown')
+  }
 
   return (
     <SectionCard
@@ -101,7 +132,7 @@ export function ProxyCard({
         onClick={() => primaryGroup?.now && onTestDelay(primaryGroup.now)}
         disabled={!interactive || !primaryGroup?.now || Boolean(testingNodes[primaryGroup?.now])}
       >
-        <div className="banner-icon-wrap"><span className="banner-dot" /></div>
+        <div className="banner-icon-wrap"><span className={classNames('banner-dot', unhealthy && 'danger')} /></div>
         <div className="banner-copy">
           <span className="banner-label">{t('proxy.currentNode')}</span>
           <strong>{primaryGroup?.now || t('proxy.unselected')}</strong>
@@ -120,6 +151,35 @@ export function ProxyCard({
           <span>ms</span>
         </div>
       </button>
+
+      {healthMessage && (
+        <div className={classNames('node-health-banner', unhealthy && 'danger')} role="status">
+          {healthMessage}
+        </div>
+      )}
+
+      <div className="auto-switch-row">
+        <label className="field checkbox-field auto-switch-control">
+          <input
+            type="checkbox"
+            role="switch"
+            checked={autoSwitch}
+            disabled={autoSwitchDisabled}
+            aria-busy={autoSwitchBusy ? true : undefined}
+            aria-describedby="auto-switch-help"
+            onChange={(event) => {
+              const enabled = event.target.checked
+              Promise.resolve(onToggleAutoSwitch?.(enabled)).catch((error) => {
+                const message = error instanceof Error ? error.message : String(error)
+                showToast?.(message, 'error')
+              })
+            }}
+          />
+          <span>{t('proxy.autoSwitch')}</span>
+          {autoSwitchBusy && <LoaderCircle size={12} className="spin" aria-hidden="true" />}
+        </label>
+        <p id="auto-switch-help" className="auto-switch-help">{t('proxy.autoSwitchHelp')}</p>
+      </div>
 
       <div className="proxy-grid-wrap">
         {primaryGroup ? (

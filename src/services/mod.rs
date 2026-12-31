@@ -1,4 +1,5 @@
 pub mod config;
+pub mod failover;
 pub mod firewall;
 pub mod netfilter;
 pub mod node_parser;

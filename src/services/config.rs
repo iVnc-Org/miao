@@ -2751,6 +2751,19 @@ mod tests {
     }
 
     #[test]
+    fn config_cache_fingerprint_ignores_auto_switch() {
+        let first = Config::default();
+        let second = Config {
+            auto_switch: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            config_cache_fingerprint(&first).unwrap(),
+            config_cache_fingerprint(&second).unwrap()
+        );
+    }
+
+    #[test]
     fn normalize_cached_sing_box_config_repairs_proxy_dns_bootstrap() {
         let config = json!({
             "route": {

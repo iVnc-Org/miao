@@ -1,0 +1,134 @@
+import { readFileSync } from 'node:fs'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { expect, it, vi } from 'vitest'
+import { ProxyCard } from './ProxyCard.jsx'
+
+const baseStatus = {
+  running: true,
+  initializing: false,
+  mode: 'global',
+  node_health: {
+    auto_switch: false,
+    state: 'ok',
+    node: 'node-a',
+    active: 'node-a',
+    elapsed_secs: null,
+  },
+}
+
+const props = {
+  status: baseStatus,
+  primaryGroup: { now: 'node-a', all: ['node-a', 'node-b'] },
+  primaryGroupName: 'proxy',
+  interactive: true,
+  currentNodeMeta: null,
+  delays: {},
+  testingNodes: {},
+  testingGroup: '',
+  autoSwitchBusy: false,
+  showToast: vi.fn(),
+  onTestDelay: vi.fn(),
+  onTestGroupDelays: vi.fn(),
+  onSwitchProxy: vi.fn(),
+  onToggleAutoSwitch: vi.fn(),
+  onOpenAddNode: vi.fn(),
+}
+
+function renderWithHealth(health, overrides = {}) {
+  return render(
+    <ProxyCard
+      {...props}
+      {...overrides}
+      status={{ ...baseStatus, ...overrides.status, node_health: health }}
+    />
+  )
+}
+
+it('explains a dead node while automatic switching is off', () => {
+  renderWithHealth({ auto_switch: false, state: 'down', node: 'node-a', active: 'node-a', elapsed_secs: 45 })
+  expect(screen.getByRole('status')).toHaveTextContent('「node-a」没有响应（不到 1 分钟），经代理的网络不可用。请选择其他节点，或开启自动切换。')
+  expect(document.querySelector('.banner-dot')).toHaveClass('danger')
+})
+
+it('uses the single-node advice and whole elapsed minutes', () => {
+  renderWithHealth(
+    { auto_switch: false, state: 'down', node: 'node-a', active: 'node-a', elapsed_secs: 125 },
+    { primaryGroup: { now: 'node-a', all: ['node-a'] } }
+  )
+  expect(screen.getByRole('status')).toHaveTextContent('「node-a」没有响应（2 分钟），经代理的网络不可用。请检查节点或添加其他节点。')
+})
+
+it('explains search, temporary switching, and all nodes being down', () => {
+  const { unmount } = renderWithHealth({ auto_switch: true, state: 'down', node: 'node-a', active: 'node-a', elapsed_secs: 10 })
+  expect(screen.getByRole('status')).toHaveTextContent('「node-a」没有响应，正在寻找可用节点…')
+  unmount()
+
+  const switched = renderWithHealth({ auto_switch: true, state: 'switched', node: 'node-a', active: 'node-b', elapsed_secs: 80 })
+  expect(screen.getByRole('status')).toHaveTextContent('「node-a」没有响应，已临时切换到「node-b」；恢复后自动切回，点选任一节点可固定使用。')
+  switched.unmount()
+
+  renderWithHealth({ auto_switch: true, state: 'all_down', node: 'node-a', active: 'node-a', elapsed_secs: 200 })
+  expect(screen.getByRole('status')).toHaveTextContent('所有节点都没有响应。可能是本机网络中断，或节点已失效，请检查网络或刷新订阅。')
+})
+
+it('calls the auto-switch handler and exposes a busy state', () => {
+  const onToggleAutoSwitch = vi.fn()
+  const { unmount } = renderWithHealth(
+    { auto_switch: false, state: 'ok', node: 'node-a', active: 'node-a', elapsed_secs: null },
+    { onToggleAutoSwitch }
+  )
+  fireEvent.click(screen.getByRole('switch', { name: '节点失效时自动切换' }))
+  expect(onToggleAutoSwitch).toHaveBeenCalledWith(true)
+  unmount()
+
+  renderWithHealth(
+    { auto_switch: true, state: 'ok', node: 'node-a', active: 'node-a', elapsed_secs: null },
+    { autoSwitchBusy: true }
+  )
+  expect(screen.getByRole('switch')).toBeDisabled()
+  expect(screen.getByRole('switch')).toHaveAttribute('aria-busy', 'true')
+})
+
+it('disables enabling automatic switching with only one node', () => {
+  renderWithHealth(
+    { auto_switch: false, state: 'ok', node: 'node-a', active: 'node-a', elapsed_secs: null },
+    { primaryGroup: { now: 'node-a', all: ['node-a'] } }
+  )
+  expect(screen.getByRole('switch')).toBeDisabled()
+})
+
+it('stays usable while the core is stopped even when the node count is zero or unknown', () => {
+  const unknown = renderWithHealth(
+    { auto_switch: false, state: 'unknown', node: null, active: null, elapsed_secs: null },
+    {
+      primaryGroup: null,
+      status: { running: false },
+    }
+  )
+  expect(screen.getByRole('switch')).toBeEnabled()
+  unknown.unmount()
+
+  renderWithHealth(
+    { auto_switch: false, state: 'unknown', node: null, active: null, elapsed_secs: null },
+    {
+      primaryGroup: { now: '', all: [] },
+      status: { running: false },
+    }
+  )
+  expect(screen.getByRole('switch')).toBeEnabled()
+})
+
+it('keeps the selected node dot at full size with a long node name', () => {
+  const dotRule = readFileSync('src/styles.css', 'utf8').match(/\.proxy-tag-dot\s*\{[^}]+\}/)?.[0]
+  expect(dotRule).toMatch(/flex-shrink:\s*0/)
+})
+
+it('reports a failed save as a toast', async () => {
+  const showToast = vi.fn()
+  renderWithHealth(
+    { auto_switch: false, state: 'ok', node: 'node-a', active: 'node-a', elapsed_secs: null },
+    { showToast, onToggleAutoSwitch: vi.fn().mockRejectedValue(new Error('save failed')) }
+  )
+  fireEvent.click(screen.getByRole('switch'))
+  await waitFor(() => expect(showToast).toHaveBeenCalledWith('save failed', 'error'))
+})

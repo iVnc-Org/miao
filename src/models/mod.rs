@@ -5,8 +5,9 @@ pub mod proxy;
 pub mod version;
 
 pub use api::{
-    ApiResponse, ConnectivityResult, ContentSubRequest, ModeRequest, ReplaceSubRequest,
-    ShareEndpoint, ShareTestRequest, ShareTestResult, StatusData, SubRequest, SubState, SubStatus,
+    ApiResponse, ConnectivityResult, ContentSubRequest, ModeRequest, NodeHealth, NodeHealthState,
+    ReplaceSubRequest, ShareEndpoint, ShareTestRequest, ShareTestResult, StatusData, SubRequest,
+    SubState, SubStatus,
 };
 pub use config::{
     BypassAction, Config, PoolConfig, ProcessListMode, ProcessMatch, ProcessProxyConfig, ProxyMode,
