@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::models::{Config, GitHubRelease, SubStatus};
+use crate::models::{Config, GitHubRelease, NodeHealth, NodeHealthState, SubStatus};
 
 /// 应用状态容器 - 包含所有运行时状态
 /// 通过依赖注入传递，避免全局静态变量
@@ -37,6 +37,35 @@ pub struct AppState {
     pub upgrade_attempt: AtomicU64,
     /// `Some(attempt)` asks that attempt to stop before installation.
     pub upgrade_cancel: StdMutex<Option<u64>>,
+    pub status_requested_at: StdMutex<Option<Instant>>,
+    pub node_health: StdMutex<NodeHealthRuntime>,
+}
+
+#[derive(Clone, Default)]
+pub struct NodeHealthRuntime {
+    pub state: NodeHealthState,
+    pub node: Option<String>,
+    pub active: Option<String>,
+    pub outage_since: Option<Instant>,
+    pub temporary: bool,
+}
+
+impl NodeHealthRuntime {
+    pub fn unknown() -> Self {
+        Self::default()
+    }
+
+    pub fn api(&self, auto_switch: bool, now: Instant) -> NodeHealth {
+        NodeHealth {
+            auto_switch,
+            state: self.state,
+            node: self.node.clone(),
+            active: self.active.clone(),
+            elapsed_secs: self
+                .outage_since
+                .map(|since| now.saturating_duration_since(since).as_secs()),
+        }
+    }
 }
 
 impl AppState {
@@ -86,6 +115,8 @@ impl AppState {
             upgrading: AtomicBool::new(false),
             upgrade_attempt: AtomicU64::new(0),
             upgrade_cancel: StdMutex::new(None),
+            status_requested_at: StdMutex::new(None),
+            node_health: StdMutex::new(NodeHealthRuntime::unknown()),
         })
     }
 }

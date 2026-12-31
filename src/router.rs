@@ -9,7 +9,9 @@ use crate::handlers::{
     clash::{get_proxies, switch_proxy, test_proxy_delay, traffic_ws},
     nodes::{add_node, delete_node, get_node_inventory, get_nodes, update_node},
     proxy::set_last_proxy,
-    service::{get_status, set_mode, start_service, stop_service, test_connectivity},
+    service::{
+        get_status, set_auto_switch, set_mode, start_service, stop_service, test_connectivity,
+    },
     share::{get_share, get_share_endpoints, set_share, test_share_endpoint},
     static_assets::{serve_favicon, serve_index},
     subs::{add_sub, add_sub_content, delete_sub, get_subs, refresh_subs, replace_sub},
@@ -51,6 +53,7 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/service/start", post(start_service))
         .route("/api/service/stop", post(stop_service))
         .route("/api/mode", post(set_mode))
+        .route("/api/auto-switch", put(set_auto_switch))
         .route("/api/tun-process", get(get_tun_process))
         .route("/api/tun-process", post(set_tun_process))
         .route("/api/share", get(get_share))
@@ -146,6 +149,32 @@ mod tests {
         models::Config,
         test_support::{empty_request, json_request, response_json, response_text, test_app},
     };
+
+    #[tokio::test]
+    async fn auto_switch_route_saves_and_is_reported_in_status() {
+        let app = test_app(Config::default()).await;
+
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                "PUT",
+                "/api/auto-switch",
+                json!({"enabled": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        assert_eq!(value["success"], true);
+
+        let response = app
+            .oneshot(empty_request("GET", "/api/status"))
+            .await
+            .unwrap();
+        let value = response_json(response).await;
+        assert_eq!(value["data"]["node_health"]["auto_switch"], true);
+        assert_eq!(value["data"]["node_health"]["state"], "unknown");
+    }
 
     #[tokio::test]
     async fn router_serves_index_page() {

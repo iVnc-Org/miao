@@ -5,6 +5,7 @@
 - 三种代理模式：全局代理、进程代理、代理池。
 - 订阅与手动节点管理，支持多种 URI 协议和本地缓存。
 - 面板密码登录、网页升级与运行状态恢复。
+- 节点失效提示，可选自动临时切换到可用节点并在恢复后切回。
 - 通过 SSH 部署或恢复 VPS Hysteria2 节点，也可由 CLI 自动部署并启用全局代理。
 
 [界面预览](docs/screenshots.md) · [完整文档](docs/README.md) · [下载最新版本](https://github.com/iVnc-Org/miao/releases/tag/latest)

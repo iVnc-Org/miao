@@ -36,6 +36,26 @@ impl<T: Serialize> ApiResponse<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeHealthState {
+    #[default]
+    Unknown,
+    Ok,
+    Down,
+    Switched,
+    AllDown,
+}
+
+#[derive(Serialize)]
+pub struct NodeHealth {
+    pub auto_switch: bool,
+    pub state: NodeHealthState,
+    pub node: Option<String>,
+    pub active: Option<String>,
+    pub elapsed_secs: Option<u64>,
+}
+
 #[derive(Serialize)]
 pub struct StatusData {
     pub running: bool,
@@ -43,6 +63,7 @@ pub struct StatusData {
     pub mode: ProxyMode,
     pub tun: super::config::TunConfig,
     pub runtime: crate::services::routing::RuntimeStatus,
+    pub node_health: NodeHealth,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

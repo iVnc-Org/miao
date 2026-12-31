@@ -1,20 +1,20 @@
 use axum::{extract::State, http::StatusCode, response::Json};
 use serde::Deserialize;
-use std::{net::IpAddr, sync::Arc, time::Instant};
+use std::{future::Future, net::IpAddr, sync::Arc, time::Instant};
 use tokio::time::Duration;
 
 use crate::error::AppError;
 use crate::models::{
-    ApiResponse, ConnectivityResult, ModeRequest, ProxyMode, StatusData, DEFAULT_SOCKS_LISTEN,
-    DEFAULT_SOCKS_PORT,
+    ApiResponse, ConnectivityResult, LastProxy, ModeRequest, ProxyMode, StatusData,
+    DEFAULT_SOCKS_LISTEN, DEFAULT_SOCKS_PORT,
 };
 use crate::responses::{status_error, success, success_no_data, HandlerResult};
 use crate::services::{
     config::{
         apply_persistent_config_change, gen_config, restore_config_from_cache, save_config_cache,
-        SubFetchPolicy,
+        save_config_to, SubFetchPolicy,
     },
-    proxy::restore_last_proxy,
+    proxy::{restore_last_proxy, save_last_proxy},
     routing::{self, RuntimePhase},
     runtime::save_running_state,
     singbox::{get_sing_box_home, sing_box_is_running, start_sing_internal, stop_sing_internal},
@@ -22,6 +22,10 @@ use crate::services::{
 use crate::state::AppState;
 
 pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<ApiResponse<StatusData>> {
+    *state
+        .status_requested_at
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
     let alive = sing_box_is_running(&state).await;
     let mut runtime = state
         .runtime_status
@@ -67,6 +71,17 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<ApiResponse<
     let config_source = state.config_source.lock().await.clone();
     let config = state.config.read().await.clone();
     let mode = config.mode;
+    let auto_switch = config.auto_switch;
+    let node_health = if running {
+        state
+            .node_health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    } else {
+        crate::state::NodeHealthRuntime::unknown()
+    }
+    .api(auto_switch, Instant::now());
 
     success(
         if running { "running" } else { "stopped" },
@@ -76,12 +91,137 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<ApiResponse<
             mode,
             tun: config.tun,
             runtime,
+            node_health,
             pid,
             uptime_secs,
             warning,
             config_source,
         },
     )
+}
+
+async fn current_active_proxy(state: &Arc<AppState>) -> Option<String> {
+    let response = state
+        .http_client
+        .get(format!(
+            "{}/proxies/proxy",
+            crate::services::failover::CONTROLLER_BASE
+        ))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response
+        .json::<serde_json::Value>()
+        .await
+        .ok()?
+        .get("now")?
+        .as_str()
+        .map(str::to_string)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AutoSwitchRequest {
+    enabled: bool,
+}
+
+pub async fn set_auto_switch(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AutoSwitchRequest>,
+) -> HandlerResult {
+    let active_state = state.clone();
+    set_auto_switch_with_saver(
+        &state,
+        req.enabled,
+        move || {
+            let state = active_state.clone();
+            async move { current_active_proxy(&state).await }
+        },
+        |selection| {
+            let selection = selection.clone();
+            async move { save_last_proxy(&selection).await }
+        },
+    )
+    .await
+}
+
+async fn set_auto_switch_with_saver<F, Fut, A, AFut>(
+    state: &Arc<AppState>,
+    enabled: bool,
+    active_proxy: A,
+    save_selection: F,
+) -> HandlerResult
+where
+    F: FnOnce(&LastProxy) -> Fut,
+    Fut: Future<Output = crate::error::AppResult<()>>,
+    A: FnOnce() -> AFut,
+    AFut: Future<Output = Option<String>>,
+{
+    let _config_update = state.config_update.lock().await;
+    let old_config = state.config.read().await.clone();
+    if old_config.auto_switch == enabled {
+        return Ok(success_no_data("Auto switch unchanged"));
+    }
+
+    let active_to_save = if enabled {
+        None
+    } else {
+        let health = state
+            .node_health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if health.temporary {
+            match active_proxy()
+                .await
+                .or(health.active)
+                .filter(|active| !active.is_empty())
+            {
+                Some(active) => Some(active),
+                None => {
+                    return Err(status_error(
+                        StatusCode::CONFLICT,
+                        "Cannot disable auto switch before the active node is known",
+                    ))
+                }
+            }
+        } else {
+            None
+        }
+    };
+
+    let mut new_config = old_config.clone();
+    new_config.auto_switch = enabled;
+    if let Err(error) = save_config_to(&state.config_path, &new_config).await {
+        return Err(status_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to save auto switch setting: {error}"),
+        ));
+    }
+
+    if let Some(active) = active_to_save {
+        let selection = LastProxy {
+            group: "proxy".into(),
+            name: active,
+        };
+        if let Err(error) = save_selection(&selection).await {
+            let rollback = save_config_to(&state.config_path, &old_config)
+                .await
+                .err()
+                .map(|rollback| format!("; rollback failed: {rollback}"))
+                .unwrap_or_default();
+            return Err(status_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to save the active node as the selection: {error}{rollback}"),
+            ));
+        }
+    }
+
+    *state.config.write().await = new_config;
+    Ok(success_no_data("Auto switch setting saved"))
 }
 
 pub async fn start_service(State(state): State<Arc<AppState>>) -> HandlerResult {
@@ -369,9 +509,13 @@ fn socks_proxy_url(listen: &str, port: u16) -> String {
 mod tests {
     use axum::extract::State;
 
-    use super::{get_status, socks_proxy_url};
-    use crate::models::{Config, ProxyMode};
+    use super::{
+        get_status, set_auto_switch, set_auto_switch_with_saver, socks_proxy_url, AutoSwitchRequest,
+    };
+    use crate::models::{Config, NodeHealthState, ProxyMode};
+    use crate::state::NodeHealthRuntime;
     use crate::test_support::app_state;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn get_status_reports_stopped_when_no_process_exists() {
@@ -385,6 +529,110 @@ mod tests {
         assert!(!data.running);
         assert!(data.pid.is_none());
         assert!(data.uptime_secs.is_none());
+    }
+
+    #[tokio::test]
+    async fn auto_switch_setting_saves_without_restart_and_is_visible_in_status() {
+        let state = app_state(Config::default());
+        let epoch = state
+            .runtime_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        let response = set_auto_switch(
+            State(state.clone()),
+            axum::response::Json(AutoSwitchRequest { enabled: true }),
+        )
+        .await;
+        assert!(response.is_ok());
+        assert!(state.config.read().await.auto_switch);
+        assert_eq!(
+            state
+                .runtime_epoch
+                .load(std::sync::atomic::Ordering::SeqCst),
+            epoch,
+            "changing the failover option must not restart or supersede the core"
+        );
+        let saved: Config =
+            serde_yaml::from_str(&tokio::fs::read_to_string(&state.config_path).await.unwrap())
+                .unwrap();
+        assert!(saved.auto_switch);
+
+        let axum::response::Json(status) = get_status(State(state)).await;
+        assert!(status.data.unwrap().node_health.auto_switch);
+    }
+
+    #[tokio::test]
+    async fn disabling_auto_switch_with_a_temporary_node_saves_the_active_node() {
+        for health_state in [
+            NodeHealthState::Switched,
+            NodeHealthState::Down,
+            NodeHealthState::AllDown,
+        ] {
+            let state = app_state(Config {
+                auto_switch: true,
+                ..Default::default()
+            });
+            *state.node_health.lock().unwrap() = NodeHealthRuntime {
+                state: health_state,
+                node: Some("chosen".into()),
+                active: Some("temporary".into()),
+                outage_since: Some(std::time::Instant::now()),
+                temporary: true,
+            };
+            let saved_selection = Arc::new(std::sync::Mutex::new(None));
+            let saved_selection_clone = saved_selection.clone();
+
+            let response = set_auto_switch_with_saver(
+                &state,
+                false,
+                || std::future::ready(None),
+                move |selection| {
+                    *saved_selection_clone.lock().unwrap() = Some(selection.clone());
+                    async move { Ok(()) }
+                },
+            )
+            .await;
+
+            assert!(response.is_ok());
+            assert!(!state.config.read().await.auto_switch);
+            let selection = saved_selection.lock().unwrap().clone().unwrap();
+            assert_eq!(selection.group, "proxy");
+            assert_eq!(selection.name, "temporary");
+        }
+    }
+
+    #[tokio::test]
+    async fn disabling_auto_switch_without_a_temporary_node_does_not_save_a_selection() {
+        let state = app_state(Config {
+            auto_switch: true,
+            ..Default::default()
+        });
+        *state.node_health.lock().unwrap() = NodeHealthRuntime {
+            state: NodeHealthState::Down,
+            node: Some("chosen".into()),
+            active: Some("active".into()),
+            outage_since: Some(std::time::Instant::now()),
+            temporary: false,
+        };
+        let saved_selection = Arc::new(std::sync::Mutex::new(None));
+
+        let response = set_auto_switch_with_saver(
+            &state,
+            false,
+            || std::future::ready(Some("controller-active".to_string())),
+            {
+                let saved_selection = saved_selection.clone();
+                move |selection| {
+                    *saved_selection.lock().unwrap() = Some(selection.clone());
+                    async move { Ok(()) }
+                }
+            },
+        )
+        .await;
+
+        assert!(response.is_ok());
+        assert!(!state.config.read().await.auto_switch);
+        assert!(saved_selection.lock().unwrap().is_none());
     }
 
     #[test]

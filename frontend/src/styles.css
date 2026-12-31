@@ -723,6 +723,7 @@ html[data-embed-mode='true'] .right-column {
 .proxy-tag-dot {
     width: 6px;
     height: 6px;
+    flex-shrink: 0;
     border-radius: 999px;
     background: var(--success);
 }
@@ -1982,3 +1983,61 @@ html[data-embed-mode='true'] .modal-card {
 .auth-page { min-height: 100dvh; display: grid; place-items: center; padding: 24px; }
 .auth-card { width: min(100%, 420px); }
 .auth-card form { display: grid; gap: 16px; }
+.banner-dot.danger {
+    background: var(--danger);
+    box-shadow: 0 0 16px rgba(209, 107, 107, 0.45);
+}
+.banner-copy strong,
+.proxy-node-name,
+.proxy-tag span:last-child {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+.proxy-node-name {
+    display: inline-block;
+}
+.proxy-tag {
+    max-width: 100%;
+}
+.node-health-banner {
+    flex-shrink: 0;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border-soft);
+    color: var(--warning);
+    background: var(--surface-soft);
+    font-size: 12px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+.node-health-banner.danger {
+    color: var(--danger);
+}
+.auto-switch-row {
+    flex-shrink: 0;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border-soft);
+}
+.auto-switch-control {
+    margin: 0;
+}
+.auto-switch-control input[type="checkbox"]:disabled {
+    cursor: not-allowed;
+}
+.auto-switch-control .spin {
+    color: var(--accent);
+}
+.auto-switch-help {
+    margin: 4px 0 0 26px;
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+@media (max-width: 560px) {
+    .node-health-banner,
+    .auto-switch-row {
+        padding-left: 12px;
+        padding-right: 12px;
+    }
+}

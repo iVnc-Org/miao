@@ -397,6 +397,15 @@ export default function App() {
     t,
   ])
 
+  const handleToggleAutoSwitch = useCallback(async (enabled) => {
+    await apiCall(
+      'auto-switch',
+      { method: 'PUT', body: JSON.stringify({ enabled }) },
+      'autoSwitch'
+    )
+    await fetchStatus()
+  }, [apiCall, fetchStatus])
+
   const handleSwitchProxy = useCallback(async (groupName, nodeName) => {
     if (!status.running) return
     try {
@@ -805,9 +814,12 @@ export default function App() {
               delays={delays}
               testingNodes={testingNodes}
               testingGroup={testingGroup}
+              autoSwitchBusy={loadingAction === 'autoSwitch'}
+              showToast={showToast}
               onTestDelay={handleTestDelay}
               onTestGroupDelays={handleTestGroupDelays}
               onSwitchProxy={handleSwitchProxy}
+              onToggleAutoSwitch={handleToggleAutoSwitch}
               onOpenAddNode={handleOpenAddNode}
             />
           </div>

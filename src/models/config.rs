@@ -302,6 +302,12 @@ pub struct Config {
     pub tun_process: ProcessProxyConfig,
     #[serde(default, skip_serializing_if = "PoolConfig::is_default")]
     pub share: PoolConfig,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_switch: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub const DEFAULT_PORT: u16 = 6161;
@@ -341,6 +347,28 @@ mod tests {
             .normalized()
             .is_err());
         }
+    }
+
+    #[test]
+    fn auto_switch_defaults_off_and_is_omitted_when_false() {
+        let without_key: Config = serde_yaml::from_str(
+            "mode: global
+nodes: []
+",
+        )
+        .unwrap();
+        assert!(!without_key.auto_switch);
+        assert!(!serde_yaml::to_string(&Config::default())
+            .unwrap()
+            .contains("auto_switch"));
+
+        let enabled = Config {
+            auto_switch: true,
+            ..Default::default()
+        };
+        let yaml = serde_yaml::to_string(&enabled).unwrap();
+        assert!(yaml.contains("auto_switch: true"));
+        assert!(serde_yaml::from_str::<Config>(&yaml).unwrap().auto_switch);
     }
 
     #[test]
