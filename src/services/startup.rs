@@ -1,8 +1,9 @@
 //! One-shot CLI startup orchestration. SSH credentials never enter persisted state.
 use super::{
-    config::{gen_config, save_config_cache, save_config_to, SubFetchPolicy},
+    config::{
+        gen_config, restore_config_from_cache, save_config_cache, save_config_to, SubFetchPolicy,
+    },
     proxy::{load_last_proxy, save_last_proxy},
-    runtime::{load_runtime_state, save_running_state},
     singbox::{
         sing_box_is_running, start_sing_internal, stop_sing_internal, validate_sing_box_config,
     },
@@ -55,6 +56,7 @@ pub async fn run(
     request: Option<Connection>,
 ) -> AppResult<()> {
     allowed(&state)?;
+    super::supervisor::note_explicit_start_or_stop(&state);
     let mut candidate = state.config.read().await.clone();
     normalize_mode(&mut candidate, mode)?;
     // Do local prerequisite work before changing any remote service.
@@ -107,11 +109,131 @@ pub async fn run(
     }
 }
 
+/// Start from the locally cached configuration, exactly as the boot path does.
+/// Host preparation stays outside `config_update`; the epoch, not a new one owned
+/// by this function, controls cancellation.
+pub async fn start_from_cache_or_bootstrap(
+    state: &Arc<AppState>,
+    epoch: u64,
+    migration_warning: Option<String>,
+    boot_start: bool,
+) -> AppResult<()> {
+    let mode = state.config.read().await.mode;
+    if let Err(error) = super::routing::prepare_host(state, mode, epoch).await {
+        if super::routing::is_current(state, epoch) {
+            super::routing::status(
+                state,
+                super::routing::RuntimePhase::Failed,
+                None,
+                Some(error.to_string()),
+            );
+        }
+        return Err(error);
+    }
+
+    let _config_update = state.config_update.lock().await;
+    super::routing::check_current(state, epoch)?;
+    let config = state.config.read().await.clone();
+    tracing::info!("Preparing sing-box config...");
+    match restore_config_from_cache(&config, state).await {
+        Ok(_) => {
+            tracing::info!("Using cached config for startup");
+            if boot_start {
+                *state.config_source.lock().await = Some("cache".to_string());
+                *state.config_warning.lock().await =
+                    Some("当前使用上次成功生成的缓存配置，订阅未在启动时自动刷新".to_string());
+            }
+        }
+        Err(cache_err) => {
+            tracing::info!(error = %cache_err, "No matching config cache available, generating config");
+            // 开机自启不主动刷订阅：链接几分钟就失效，抓也是白抓。
+            // 只有节点缓存彻底为空时才做一次首装抓取。
+            match gen_config(&config, state, SubFetchPolicy::CacheOrBootstrap).await {
+                Ok(outcome) => {
+                    if outcome.has_sub_nodes() || config.subs.is_empty() {
+                        save_config_cache(&config).await;
+                    } else if boot_start && !config.subs.is_empty() {
+                        *state.config_warning.lock().await =
+                            Some("订阅节点缓存为空，请点击刷新订阅".to_string());
+                    }
+                    if boot_start {
+                        *state.config_source.lock().await = Some("generated".to_string());
+                        if outcome.has_sub_nodes() || config.subs.is_empty() {
+                            *state.config_warning.lock().await = migration_warning.clone();
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(error = %error, "Failed to generate config");
+                    if super::routing::is_current(state, epoch) {
+                        super::routing::status(
+                            state,
+                            super::routing::RuntimePhase::Failed,
+                            None,
+                            Some(error.to_string()),
+                        );
+                    }
+                    if boot_start {
+                        *state.config_warning.lock().await =
+                            Some("无法生成配置且无匹配缓存，请添加有效订阅或手动节点".to_string());
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    let wanted_running = super::runtime::wanted_state(state).await.running;
+    let core_running = sing_box_is_running(state).await;
+    if (boot_start && state.startup_cancelled.load(Ordering::SeqCst))
+        || state.shutting_down.load(Ordering::SeqCst)
+        || state.upgrading.load(Ordering::SeqCst)
+        || (!boot_start && state.initializing.load(Ordering::SeqCst))
+        || !wanted_running
+        || core_running
+    {
+        if super::routing::is_current(state, epoch) && !core_running {
+            super::routing::status(
+                state,
+                if wanted_running {
+                    super::routing::RuntimePhase::Failed
+                } else {
+                    super::routing::RuntimePhase::Stopped
+                },
+                None,
+                None,
+            );
+        }
+        return Err(AppError::message(
+            "START_CANCELLED: activation superseded by another request",
+        ));
+    }
+    super::routing::check_current(state, epoch)?;
+    start_sing_internal(state).await?;
+    tracing::info!("sing-box started successfully");
+    match super::runtime::record_running_if_current(state, epoch).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(AppError::message(
+                "START_CANCELLED: activation superseded by another request",
+            ));
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "Failed to save runtime state after startup");
+        }
+    }
+    save_config_cache(&config).await;
+    // Restore under the configuration lock so a delayed task cannot
+    // overwrite a newer CLI or web node selection.
+    super::proxy::restore_last_proxy(state).await;
+    Ok(())
+}
+
 async fn resume_baseline(state: &Arc<AppState>) -> AppResult<()> {
     let _lock = state.config_update.lock().await;
     allowed(state)?;
     let config = state.config.read().await.clone();
-    if !load_runtime_state().await.running
+    if !super::runtime::wanted_state(state).await.running
         || sing_box_is_running(state).await
         || (config.nodes.is_empty() && config.subs.is_empty())
     {
@@ -457,7 +579,7 @@ async fn activate(state: &Arc<AppState>, mode: ProxyMode, tag: Option<&str>) -> 
     allowed(state)?;
     let old = state.config.read().await.clone();
     let old_running = sing_box_is_running(state).await;
-    let old_intent = load_runtime_state().await;
+    let old_intent = super::runtime::wanted_state(state).await;
     let old_selection = load_last_proxy().await;
     let mut candidate = old.clone();
     normalize_mode(&mut candidate, mode)?;
@@ -495,7 +617,11 @@ async fn activate(state: &Arc<AppState>, mode: ProxyMode, tag: Option<&str>) -> 
             })
             .await?;
         }
-        save_running_state(true).await?;
+        if !super::runtime::record_running_if_current(state, epoch).await? {
+            return Err(AppError::message(
+                "START_CANCELLED: activation superseded by another request",
+            ));
+        }
         *state.config.write().await = candidate.clone();
         save_config_cache(&candidate).await;
         *state.config_source.lock().await = Some("generated".into());
@@ -523,8 +649,9 @@ async fn activate(state: &Arc<AppState>, mode: ProxyMode, tag: Option<&str>) -> 
         if let Err(error) = selection_result {
             rollback_errors.push(format!("selection: {error}"));
         }
-        if let Err(error) = super::runtime::save_runtime_state(old_intent).await {
-            rollback_errors.push(format!("runtime state: {error}"));
+        match super::runtime::restore_if_current(state, old_intent, epoch).await {
+            Ok(_) => {}
+            Err(error) => rollback_errors.push(format!("runtime state: {error}")),
         }
         if !old.nodes.is_empty() || !old.subs.is_empty() {
             // Rollback must use local caches, never refresh subscriptions.

@@ -4,6 +4,7 @@ use std::{future::Future, net::IpAddr, sync::Arc, time::Instant};
 use tokio::time::Duration;
 
 use crate::error::AppError;
+use crate::handlers::restoring_proxy_suffix;
 use crate::models::{
     ApiResponse, ConnectivityResult, LastProxy, ModeRequest, ProxyMode, StatusData,
     DEFAULT_SOCKS_LISTEN, DEFAULT_SOCKS_PORT,
@@ -16,7 +17,7 @@ use crate::services::{
     },
     proxy::{restore_last_proxy, save_last_proxy},
     routing::{self, RuntimePhase},
-    runtime::save_running_state,
+    runtime,
     singbox::{get_sing_box_home, sing_box_is_running, start_sing_internal, stop_sing_internal},
 };
 use crate::state::AppState;
@@ -69,7 +70,15 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<ApiResponse<
         .load(std::sync::atomic::Ordering::Relaxed);
     let warning = state.config_warning.lock().await.clone();
     let config_source = state.config_source.lock().await.clone();
+    let (_, recorded_unrecorded) = runtime::wanted_state_details(&state).await;
     let config = state.config.read().await.clone();
+    let unrecorded =
+        recorded_unrecorded && !running && (!config.nodes.is_empty() || !config.subs.is_empty());
+    let recovery = state
+        .recovery
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .status(Instant::now(), unrecorded, runtime.phase);
     let mode = config.mode;
     let auto_switch = config.auto_switch;
     let node_health = if running {
@@ -96,6 +105,7 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<ApiResponse<
             uptime_secs,
             warning,
             config_source,
+            recovery,
         },
     )
 }
@@ -233,6 +243,7 @@ pub async fn start_service(State(state): State<Arc<AppState>>) -> HandlerResult 
     }
     routing::retry_nft_rules();
     let epoch = routing::supersede(&state);
+    crate::services::supervisor::note_explicit_start_or_stop(&state);
     let mode = state.config.read().await.mode;
     if let Err(error) = routing::prepare_host(&state, mode, epoch).await {
         if routing::is_current(&state, epoch) {
@@ -303,11 +314,20 @@ pub async fn start_service(State(state): State<Arc<AppState>>) -> HandlerResult 
         Ok(_) => {
             routing::check_current(&state, epoch)
                 .map_err(|e| status_error(StatusCode::CONFLICT, e))?;
-            if let Err(e) = save_running_state(true).await {
-                return Err(status_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to save runtime state: {}", e),
-                ));
+            match runtime::record_running_if_current(&state, epoch).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(status_error(
+                        StatusCode::CONFLICT,
+                        "START_CANCELLED: service stop superseded startup",
+                    ));
+                }
+                Err(e) => {
+                    return Err(status_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to save runtime state: {}", e),
+                    ));
+                }
             }
             // Restore under the configuration lock so a delayed task cannot
             // overwrite a newer CLI or web node selection.
@@ -336,23 +356,37 @@ pub async fn start_service(State(state): State<Arc<AppState>>) -> HandlerResult 
     }
 }
 
+async fn stop_after_recording_user_intent(
+    state: &Arc<AppState>,
+    stop: impl Future<Output = crate::error::AppResult<()>>,
+) -> (Option<AppError>, crate::error::AppResult<()>) {
+    let record_error = runtime::record_user_stopped(state).await.err();
+    crate::services::supervisor::note_explicit_start_or_stop(state);
+    // Cancellation and process termination do not queue behind subscription/package I/O.
+    // Even when the state file cannot be written, the in-memory wish is already
+    // stopped and the core must still be stopped.
+    let stop_result = stop.await;
+    (record_error, stop_result)
+}
+
 pub async fn stop_service(State(state): State<Arc<AppState>>) -> HandlerResult {
     let epoch = routing::supersede(&state);
-    // Cancellation and process termination do not queue behind subscription/package I/O.
-    stop_sing_internal(&state)
-        .await
-        .map_err(|e| status_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    state
-        .startup_cancelled
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let _config_update = state.config_update.lock().await;
-    routing::check_current(&state, epoch).map_err(|e| status_error(StatusCode::CONFLICT, e))?;
-    if let Err(e) = save_running_state(false).await {
+    let (record_error, stop_result) =
+        stop_after_recording_user_intent(&state, stop_sing_internal(&state)).await;
+    if let Err(e) = stop_result {
+        return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
+    if let Some(e) = record_error {
         return Err(status_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to save runtime state: {}", e),
         ));
     }
+    state
+        .startup_cancelled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _config_update = state.config_update.lock().await;
+    routing::check_current(&state, epoch).map_err(|e| status_error(StatusCode::CONFLICT, e))?;
     let runtime = state
         .runtime_status
         .lock()
@@ -428,7 +462,10 @@ pub async fn set_mode(
 
     match result {
         Ok(_) if was_running => Ok(success_no_data("Proxy mode updated and sing-box restarted")),
-        Ok(_) => Ok(success_no_data("Proxy mode updated")),
+        Ok(_) => Ok(success_no_data(format!(
+            "Proxy mode updated{}",
+            restoring_proxy_suffix(&state).await
+        ))),
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -510,9 +547,12 @@ mod tests {
     use axum::extract::State;
 
     use super::{
-        get_status, set_auto_switch, set_auto_switch_with_saver, socks_proxy_url, AutoSwitchRequest,
+        get_status, set_auto_switch, set_auto_switch_with_saver, socks_proxy_url,
+        stop_after_recording_user_intent, AutoSwitchRequest,
     };
+    use crate::error::AppError;
     use crate::models::{Config, NodeHealthState, ProxyMode};
+    use crate::services::runtime;
     use crate::state::NodeHealthRuntime;
     use crate::test_support::app_state;
     use std::sync::Arc;
@@ -529,6 +569,55 @@ mod tests {
         assert!(!data.running);
         assert!(data.pid.is_none());
         assert!(data.uptime_secs.is_none());
+        let recovery = serde_json::to_value(&data.recovery).unwrap();
+        assert_eq!(recovery["state"], "idle");
+        assert_eq!(recovery["attempt"], 0);
+        assert_eq!(recovery["max_attempts"], 10);
+        assert_eq!(recovery["exits"], 0);
+        assert_eq!(recovery["unrecorded"], false);
+    }
+
+    #[tokio::test]
+    async fn recovery_unrecorded_requires_old_state_file_stopped_proxy_and_configured_nodes() {
+        let state = app_state(Config {
+            subs: vec!["https://example.com/sub".into()],
+            ..Default::default()
+        });
+        state.wanted_state.lock().await.unrecorded = true;
+
+        let axum::response::Json(response) = get_status(State(state)).await;
+
+        assert!(response.data.unwrap().recovery.unrecorded);
+    }
+
+    #[tokio::test]
+    async fn stop_intent_is_recorded_before_a_failing_core_stop() {
+        let state = app_state(Config::default());
+        let path = std::env::temp_dir().join(format!(
+            "miao-stop-before-failure-{}.json",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_file(&path).await;
+        runtime::use_test_path(state.as_ref(), path.clone()).await;
+        let observed_state = state.clone();
+        let (record_error, stop_result) = stop_after_recording_user_intent(&state, async move {
+            let wanted = runtime::wanted_state(&observed_state).await;
+            assert!(!wanted.running);
+            assert!(wanted.user_stopped);
+            Err(AppError::message("stop failed"))
+        })
+        .await;
+
+        assert!(record_error.is_none());
+        assert!(stop_result.is_err());
+        let wanted = runtime::wanted_state(&state).await;
+        assert!(!wanted.running);
+        assert!(wanted.user_stopped);
+        let disk: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&path).await.unwrap()).unwrap();
+        assert_eq!(disk["running"], false);
+        assert_eq!(disk["user_stopped"], true);
+        let _ = tokio::fs::remove_file(path).await;
     }
 
     #[tokio::test]

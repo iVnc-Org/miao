@@ -15,10 +15,16 @@ export function StatusCard({
   traffic,
   loadingAction,
   onToggleService,
+  onRetryNow,
   onSetMode,
   onOpenConnections
 }) {
   const { t } = useI18n()
+  const recovery = status.recovery || null
+  const recoveryWaiting = recovery?.state === 'waiting'
+  const recoveryStarting = recovery?.state === 'starting'
+  const recoveryGaveUp = recovery?.state === 'gave_up'
+  const interrupted = recoveryWaiting || recoveryGaveUp
   const sourceText = status.config_source === 'cache'
     ? t('status.cacheConfig')
     : status.config_source === 'generated'
@@ -36,7 +42,7 @@ export function StatusCard({
     })
   const currentMode = status.mode || 'global'
   const modeSwitching = loadingAction === 'mode'
-  const starting = loadingAction === 'start' || ['preparing', 'starting'].includes(status.runtime?.phase)
+  const starting = loadingAction === 'start' || ['preparing', 'starting'].includes(status.runtime?.phase) || recoveryStarting
   const modeControlDisabled = modeSwitching || status.initializing || starting
   const modes = [
     { value: 'global', label: t('mode.global'), icon: Globe2 },
@@ -47,7 +53,61 @@ export function StatusCard({
     ? t('status.initializing')
     : status.running
       ? t('status.running')
-      : t('status.stopped')
+      : interrupted
+        ? t('status.interrupted')
+        : t('status.stopped')
+
+  const waitSeconds = recovery?.next_attempt_secs ?? 0
+  const subtitle = status.running
+    ? runningText
+    : recoveryWaiting
+      ? waitSeconds >= 60
+        ? t('recovery.countdownMinutes', {
+          minutes: Math.ceil(waitSeconds / 60),
+          attempt: recovery.attempt ?? 1,
+          max: recovery.max_attempts ?? 10,
+        })
+        : t('recovery.countdownSeconds', {
+          seconds: waitSeconds,
+          attempt: recovery.attempt ?? 1,
+          max: recovery.max_attempts ?? 10,
+        })
+      : recoveryStarting
+        ? t('recovery.startingAttempt', {
+          attempt: recovery.attempt ?? 1,
+          max: recovery.max_attempts ?? 10,
+        })
+        : status.initializing || starting
+          ? t('status.preparing')
+          : t('status.waitStart')
+
+  const modeSentence = t(currentMode === 'pool' ? 'recovery.modePool' : 'recovery.modeDirect')
+  const signal9Reason = recovery?.signal === 9
+    && /signal 9|SIGKILL/.test(recovery?.last_error || '')
+  const memorySentence = signal9Reason ? t('recovery.signal9') : ''
+  const recoveryAlert = recoveryWaiting
+    ? [
+      t((recovery?.exits ?? 0) > 0 ? 'recovery.unexpected' : 'recovery.startFailed'),
+      modeSentence,
+      memorySentence,
+    ].filter(Boolean).join(' ')
+    : recoveryGaveUp
+      ? [
+        t('recovery.gaveUp', { max: recovery?.max_attempts ?? 10 }),
+        modeSentence,
+        memorySentence,
+      ].filter(Boolean).join(' ')
+      : ''
+  const recoveryAction = recoveryGaveUp ? t('recovery.startAfterFix') : ''
+  const runtimeError = status.runtime?.error
+  const recoveryReasonShown = Boolean((recoveryWaiting || recoveryGaveUp) && recovery?.last_error)
+  const duplicateReason = recoveryReasonShown && runtimeError && (
+    runtimeError.includes(recovery.last_error) || recovery.last_error.includes(runtimeError)
+  )
+  const showRecoveredNote = status.running
+    && (recovery?.exits ?? 0) > 0
+    && typeof recovery?.last_exit_secs === 'number'
+    && recovery.last_exit_secs < 24 * 60 * 60
 
   return (
     <SectionCard className="status-card" bodyClassName="status-card-body" header={null}>
@@ -57,14 +117,8 @@ export function StatusCard({
           <div className="status-title">
             {t('status.singbox', { state: stateLabel })}
           </div>
-          <div className="status-subtitle">
-            {status.running
-              ? runningText
-              : status.initializing
-                ? t('status.preparing')
-                : t('status.waitStart')}
-          </div>
-          {status.mode !== 'pool' && (
+          <div className="status-subtitle">{subtitle}</div>
+          {status.mode !== 'pool' && !interrupted && (
             <>
               <div className="routing-note" role="status">
                 {t(starting || status.initializing ? 'routing.detecting' : status.running ? 'routing.ready' : 'routing.onStart')}
@@ -79,7 +133,39 @@ export function StatusCard({
               )}
             </>
           )}
-          {status.runtime?.error && <div className="routing-error" role="alert">{status.runtime.error}</div>}
+          {recoveryAlert && (
+            <div className="routing-error recovery-alert" role="alert">
+              <span>{recoveryAlert}</span>
+              {recovery?.last_error && (
+                <div className="recovery-reason">
+                  {t('recovery.reason', { reason: recovery.last_error })}
+                </div>
+              )}
+              {recoveryAction && <span>{recoveryAction}</span>}
+              {recoveryWaiting && (
+                <button
+                  type="button"
+                  className="recovery-inline-action"
+                  disabled={Boolean(loadingAction)}
+                  onClick={(onRetryNow || onToggleService)}
+                >
+                  {t('recovery.retryNow')}
+                </button>
+              )}
+            </div>
+          )}
+          {runtimeError && !duplicateReason && <div className="routing-error" role="alert">{runtimeError}</div>}
+          {showRecoveredNote && (
+            <div className="routing-note" role="status">
+              {t('recovery.recovered', {
+                exits: recovery.exits,
+                time: formatUptime(Math.max(1, recovery.last_exit_secs)),
+              })}
+            </div>
+          )}
+          {recovery?.unrecorded && (
+            <div className="routing-note" role="status">{t('recovery.unrecorded')}</div>
+          )}
         </div>
       </div>
 
@@ -111,13 +197,13 @@ export function StatusCard({
         ))}
       </div>
       <Button
-        tone={status.running || starting ? 'danger' : 'success'}
+        tone={status.running || starting || recoveryWaiting ? 'danger' : 'success'}
         icon={<Power size={14} />}
         loading={loadingAction === 'stop' || (status.initializing && !starting)}
         disabled={loadingAction === 'stop' || (status.initializing && !starting)}
         onClick={onToggleService}
       >
-        {starting ? t('status.cancelStart') : status.running ? t('status.stop') : t('status.start')}
+        {starting ? t('status.cancelStart') : status.running || recoveryWaiting ? t('status.stop') : t('status.start')}
       </Button>
     </SectionCard>
   )

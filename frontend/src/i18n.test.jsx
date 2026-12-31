@@ -21,6 +21,30 @@ describe('i18n and theme prefs', () => {
     expect(translate('en', 'pool.configure')).toBe('Configure')
   })
 
+  it('has recovery copy in both languages', () => {
+    for (const key of [
+      'status.interrupted',
+      'recovery.countdownSeconds',
+      'recovery.countdownMinutes',
+      'recovery.startingAttempt',
+      'recovery.unexpected',
+      'recovery.startFailed',
+      'recovery.modeDirect',
+      'recovery.modePool',
+      'recovery.signal9',
+      'recovery.retryNow',
+      'recovery.reason',
+      'recovery.gaveUp',
+      'recovery.startAfterFix',
+      'recovery.recovered',
+      'recovery.unrecorded',
+    ]) {
+      expect(translate('zh', key)).not.toBe(key)
+      expect(translate('en', key)).not.toBe(key)
+      expect(translate('en', key)).not.toBe(translate('zh', key))
+    }
+  })
+
   it('persists theme and locale from the top bar', async () => {
     const user = userEvent.setup()
     render(

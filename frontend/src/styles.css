@@ -317,6 +317,7 @@ html[data-embed-mode='true'] .workspace {
     display: flex;
     align-items: center;
     gap: 14px;
+    min-width: 0;
 }
 .status-pill-icon {
     width: 36px;
@@ -338,6 +339,7 @@ html[data-embed-mode='true'] .workspace {
     display: flex;
     flex-direction: column;
     gap: 3px;
+    min-width: 0;
 }
 .status-title {
     color: var(--text);
@@ -355,7 +357,35 @@ html[data-embed-mode='true'] .workspace {
     color: var(--text-muted);
     font-size: 12px;
 }
-.routing-error { color: var(--danger); }
+.routing-error { color: var(--danger); overflow-wrap: anywhere; }
+.recovery-alert {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+}
+.recovery-alert span,
+.recovery-reason {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.recovery-reason {
+    flex: 0 0 100%;
+}
+.recovery-inline-action {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.recovery-inline-action:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
 .routing-diagnostics summary { cursor: pointer; }
 .status-card-spacer {
     flex: 1;

@@ -121,6 +121,8 @@ miao 会把成功解析的订阅节点持久化到 `$HOME/.miao/sub_nodes.json`�
 
 上一次成功生成的完整 sing-box 配置仍会保存到 `$HOME/.miao/config.json`，`$HOME/.miao/config.meta.json` 记录当前配置指纹。升级自旧版本而 `sub_nodes.json` 尚不存在时，miao 会先从旧 `config.json` 导入其中的订阅节点，避免短时效链接已经过期后丢失现有节点。
 
-节点选择会持久化到 `$HOME/.miao/last_proxy.json`，启动/停止状态持久化到 `$HOME/.miao/runtime.json`，代理模式持久化到 `$HOME/.miao/config.yaml`。重启后 sing-box 启动成功时，miao 会自动恢复上次选择的节点；如果订阅刷新后该节点不存在，则跳过恢复并保留默认选择。
+节点选择会持久化到 `$HOME/.miao/last_proxy.json`，启动/停止状态持久化到 `$HOME/.miao/runtime.json`，代理模式持久化到 `$HOME/.miao/config.yaml`。`runtime.json` 记录用户希望的状态（`running` 与 `user_stopped`），不等于核心此刻是否真的运行。重启后 sing-box 启动成功时，miao 会自动恢复上次选择的节点；如果订阅刷新后该节点不存在，则跳过恢复并保留默认选择。
+
+运行意图为启动时，miao 会在核心意外退出或启动暂时失败后按递增间隔重试，连续 10 次仍未恢复则停止重试并等待用户处理；核心稳定运行 10 分钟或用户进行启停/配置操作后重新计数。用户停止后，添加、删除、替换或刷新订阅只会保存配置，不会启动核心。
 
 如果订阅链接是短时效链接，建议在链接有效期内完成首次添加或手动刷新。之后只要 `$HOME/.miao` 被持久化，重启不会依赖订阅链接仍然有效。容器部署时应把 `$HOME/.miao` 挂载到持久卷。

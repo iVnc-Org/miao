@@ -15,6 +15,7 @@ pub mod singbox;
 pub mod startup;
 pub mod sub_nodes;
 pub mod subscription;
+pub mod supervisor;
 pub mod version;
 pub mod vps;
 
