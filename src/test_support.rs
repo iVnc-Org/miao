@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::{
     body::{to_bytes, Body},
@@ -8,6 +8,11 @@ use axum::{
 use serde_json::Value;
 
 use crate::{models::Config, router::build_router, state::AppState};
+
+pub fn subscription_store_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 pub fn app_state(config: Config) -> Arc<AppState> {
     let config_path = std::env::temp_dir().join(format!(

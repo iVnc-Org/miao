@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::models::{SubState, SubStatus};
+use crate::models::{SubFailure, SubState, SubStatus};
 use crate::paths::data_file;
 use crate::services::write_file_atomic;
 use crate::state::AppState;
@@ -66,9 +66,12 @@ pub struct StoredSub {
     /// 最近一次抓取尝试失败。下面的 `nodes` 是上一次成功的结果，仍然有效。
     #[serde(default)]
     pub stale: bool,
-    /// 失败原因，仅用于诊断日志，不作为用户可见的错误上报。
+    /// 失败诊断，仅用于日志，不作为用户可见的错误上报。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// 上次失败的结构化原因。旧缓存没有该字段，面板按“原因未知”显示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<SubFailure>,
     #[serde(default)]
     pub nodes: Vec<StoredNode>,
 }
@@ -134,6 +137,7 @@ impl SubNodeStore {
                 fetched_at,
                 stale: false,
                 last_error: None,
+                failure: None,
                 nodes,
             },
         );
@@ -158,16 +162,23 @@ impl SubNodeStore {
                 fetched_at,
                 stale: false,
                 last_error: None,
+                failure: None,
                 nodes,
             },
         );
     }
 
     /// 记录一次失败，**保留已有节点**。这是"链接失效但节点还能用"的核心。
+    #[cfg(test)]
     pub fn record_failure(&mut self, url: &str, error: String) {
+        self.record_failure_reason(url, error, None);
+    }
+
+    pub fn record_failure_reason(&mut self, url: &str, error: String, failure: Option<SubFailure>) {
         let entry = self.subs.entry(url.to_string()).or_default();
         entry.stale = true;
         entry.last_error = Some(error);
+        entry.failure = failure;
     }
 
     pub fn status_for(&self, url: &str) -> SubStatus {
@@ -179,6 +190,7 @@ impl SubNodeStore {
                 state: SubState::Expired,
                 node_count: entry.nodes.len(),
                 details: entry.parse_details.clone(),
+                failure: entry.failure.clone(),
                 error: None,
             },
             Some(entry) => SubStatus {
@@ -188,6 +200,7 @@ impl SubNodeStore {
                 state: SubState::Cached,
                 node_count: entry.nodes.len(),
                 details: entry.parse_details.clone(),
+                failure: None,
                 error: entry.parse_warning.clone(),
             },
             None => SubStatus {
@@ -197,6 +210,7 @@ impl SubNodeStore {
                 state: SubState::Pending,
                 node_count: 0,
                 details: vec![],
+                failure: None,
                 error: None,
             },
         }
@@ -591,5 +605,49 @@ mod tests {
         .unwrap();
         assert!(load_sub_nodes_from(&path).await.subs.is_empty());
         let _ = tokio::fs::remove_file(&path).await;
+    }
+    #[test]
+    fn missing_and_unknown_failure_fields_remain_readable() {
+        let mut entry = serde_json::json!({
+            "parser_version": 3,
+            "stale": true,
+            "last_error": "timeout",
+            "nodes": []
+        });
+        let without_failure: StoredSub = serde_json::from_value(entry.clone()).unwrap();
+        assert_eq!(without_failure.failure, None);
+
+        entry["failure"] = serde_json::json!({"kind":"future_kind"});
+        let unknown: StoredSub = serde_json::from_value(entry).unwrap();
+        assert_eq!(
+            unknown.failure,
+            Some(crate::models::SubFailure::new(
+                crate::models::SubFailureKind::Unknown
+            ))
+        );
+    }
+
+    #[test]
+    fn structured_failure_preserves_nodes_for_every_kind() {
+        use crate::models::{SubFailure, SubFailureKind};
+        for kind in [
+            SubFailureKind::LinkGone,
+            SubFailureKind::AccessDenied,
+            SubFailureKind::RateLimited,
+            SubFailureKind::ProviderError,
+            SubFailureKind::NoNodes,
+            SubFailureKind::Dns,
+            SubFailureKind::Certificate,
+            SubFailureKind::Connect,
+            SubFailureKind::Timeout,
+            SubFailureKind::NodeDead,
+            SubFailureKind::NoNetwork,
+            SubFailureKind::Local,
+        ] {
+            let mut store = store_with("a", &["kept"]);
+            store.record_failure_reason("a", "diagnostic".into(), Some(SubFailure::new(kind)));
+            assert_eq!(store.subs["a"].nodes.len(), 1, "{kind:?}");
+            assert_eq!(store.status_for("a").failure.unwrap().kind, kind);
+        }
     }
 }

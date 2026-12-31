@@ -181,7 +181,7 @@ enum Action {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProbeVerdict {
+pub(crate) enum ProbeVerdict {
     Alive { delay_ms: u64 },
     Dead,
     Inconclusive,
@@ -1027,16 +1027,16 @@ impl FailoverMachine {
 }
 
 #[derive(Clone)]
-struct SelectorState {
-    now: String,
-    all: Vec<String>,
+pub(crate) struct SelectorState {
+    pub(crate) now: String,
+    pub(crate) all: Vec<String>,
 }
 
 fn selector_url(base: &str) -> String {
     format!("{base}/proxies/proxy")
 }
 
-async fn fetch_selector(
+pub(crate) async fn fetch_selector(
     client: &reqwest::Client,
     base: &str,
     timings: &Timings,
@@ -1132,7 +1132,7 @@ async fn probe_node_parallel(
     }
 }
 
-async fn probe_node(
+pub(crate) async fn probe_node(
     client: &reqwest::Client,
     base: &str,
     node: &str,

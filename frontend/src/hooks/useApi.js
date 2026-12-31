@@ -63,7 +63,11 @@ export function useApi(loadingState) {
     try {
       const response = await fetch(`/api/${endpoint}`, { headers: API_HEADERS, ...options })
       const payload = await response.json()
-      if (!response.ok || !payload.success) throw new Error(payload.message || 'Request failed')
+      if (!response.ok || !payload.success) {
+        const error = new Error(payload.message || 'Request failed')
+        error.data = payload.data
+        throw error
+      }
       return payload
     } finally {
       if (requestId.current === id) setLoadingAction('')
@@ -108,7 +112,10 @@ export function useSubs() {
     try {
       const response = await fetch('/api/subs')
       const payload = await response.json()
-      if (payload.success && payload.data) setSubs(payload.data)
+      if (payload.success && payload.data) {
+        setSubs(payload.data)
+        return payload.data
+      }
     } catch {
       // ignore
     }

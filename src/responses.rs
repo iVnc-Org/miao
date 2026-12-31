@@ -26,6 +26,21 @@ pub fn status_error<T: Serialize>(
     (status, error(message))
 }
 
+pub fn status_error_data<T: Serialize>(
+    status: StatusCode,
+    message: impl Display,
+    data: T,
+) -> (StatusCode, Json<ApiResponse<T>>) {
+    (
+        status,
+        Json(ApiResponse {
+            success: false,
+            message: message.to_string(),
+            data: Some(data),
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::{self, Display, Formatter};

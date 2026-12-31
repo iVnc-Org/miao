@@ -25,6 +25,7 @@ pub struct AppState {
     pub config_source: Mutex<Option<String>>,
     pub initializing: AtomicBool,
     pub http_client: reqwest::Client,
+    pub external_client: reqwest::Client,
     pub version_cache: ArcSwap<VersionCache>, // 使用 ArcSwap 实现无锁读取
     pub shutting_down: AtomicBool,
     pub vps_active: AtomicBool,
@@ -77,6 +78,7 @@ impl AppState {
         Self::with_config_path(config, PathBuf::from("config.yaml"))
     }
 
+    #[cfg(test)]
     pub fn with_config_path(config: Config, config_path: PathBuf) -> Result<Self, reqwest::Error> {
         Self::with_embedding(config, config_path, false)
     }
@@ -88,6 +90,10 @@ impl AppState {
     ) -> Result<Self, reqwest::Error> {
         let http_client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        let external_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .pool_max_idle_per_host(0)
             .build()?;
 
         Ok(Self {
@@ -105,6 +111,7 @@ impl AppState {
             config_source: Mutex::new(None),
             initializing: AtomicBool::new(true),
             http_client,
+            external_client,
             version_cache: ArcSwap::new(Arc::new(VersionCache {
                 release: None,
                 fetched_at: None,
@@ -180,5 +187,68 @@ mod tests {
 
         assert!(cache.release.is_none());
         assert!(cache.fetched_at.is_none());
+    }
+    #[tokio::test]
+    async fn external_client_never_reuses_idle_connections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_in_server = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                accepted_in_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    loop {
+                        let Ok(read) = socket.read(&mut buffer).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let body = b"ok";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/plain\r\n\r\n",
+                        body.len()
+                    );
+                    if socket.write_all(response.as_bytes()).await.is_err()
+                        || socket.write_all(body).await.is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                });
+            }
+        });
+
+        let state = AppState::new(Config::default()).unwrap();
+        let url = format!("http://{address}/");
+        for _ in 0..2 {
+            let text = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                state.external_client.get(&url).send(),
+            )
+            .await
+            .expect("local test server must answer")
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+            assert_eq!(text, "ok");
+        }
+
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 }

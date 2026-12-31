@@ -56,6 +56,8 @@ import {
   CONNECTIVITY_SITES,
   translateError,
   backendActionMessage,
+  refreshToast,
+  subFailureText,
 } from './utils.js'
 import { useI18n } from './i18n.jsx'
 
@@ -471,10 +473,17 @@ export default function App() {
         'addSub'
       )
       await Promise.all([fetchSubs(), refreshProxyViews()])
-      showToast(backendActionMessage(response.message, t('toast.subAdded'), t, true), 'success')
+      if (response.data?.failure) {
+        showToast(
+          t('toast.subAddedNoNodes', { reason: subFailureText(response.data.failure, t) }),
+          'info'
+        )
+      } else {
+        showToast(backendActionMessage(response.message, t('toast.subAdded'), t, true), 'success')
+      }
       return true
     } catch (error) {
-      showToast(error.message, 'error')
+      showToast(error.data?.failure ? subFailureText(error.data.failure, t) : error.message, 'error')
       return false
     }
   }, [apiCall, fetchSubs, refreshProxyViews, showToast, t])
@@ -511,7 +520,10 @@ export default function App() {
       showToast(backendActionMessage(response.message, t('toast.subReplaced'), t, true), 'success')
       return true
     } catch (replaceError) {
-      showToast(replaceError.message, 'error')
+      showToast(
+        replaceError.data?.failure ? subFailureText(replaceError.data.failure, t) : replaceError.message,
+        'error'
+      )
       return false
     }
   }, [apiCall, fetchSubs, refreshProxyViews, showToast, t])
@@ -519,9 +531,12 @@ export default function App() {
   const handleRefreshSubscriptions = useCallback(async () => {
     try {
       const response = await apiCall('subs/refresh', { method: 'POST' }, 'refreshSubs')
-      await Promise.all([fetchSubs(), refreshProxyViews()])
-      const expired = /失效|expired/i.test(response.message || '')
-      showToast(backendActionMessage(response.message, t('subs.refreshed'), t), expired ? 'info' : 'success')
+      const [freshSubs] = await Promise.all([fetchSubs(), refreshProxyViews()])
+      const retainedNodes = Array.isArray(freshSubs)
+        ? freshSubs.reduce((total, sub) => total + (sub.node_count || 0), 0)
+        : 0
+      const toast = refreshToast(response.data, t, retainedNodes)
+      showToast(toast.message, toast.tone)
     } catch (error) {
       showToast(error.message, 'error')
     }
