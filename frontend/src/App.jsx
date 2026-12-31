@@ -55,6 +55,7 @@ import {
   validateVlessFlow,
   CONNECTIVITY_SITES,
   translateError,
+  backendActionMessage,
 } from './utils.js'
 import { useI18n } from './i18n.jsx'
 
@@ -325,7 +326,7 @@ export default function App() {
       if (nextStatus?.running) tasks.push(fetchProxies())
       await Promise.all(tasks)
       setModeSetup(null)
-      showToast(t('toast.modeSwitched', { mode: t(`mode.${nextMode}`) }), 'success')
+      showToast(backendActionMessage(response.message, t('toast.modeSwitched', { mode: t(`mode.${nextMode}`) }), t, true), 'success')
       return response
     } catch (error) {
       showToast(error.message, 'error')
@@ -368,7 +369,7 @@ export default function App() {
       if (modeSetup === 'process') {
         await applyProxyMode('process')
       } else {
-        showToast(response.message || t('toast.processSaved'), 'success')
+        showToast(backendActionMessage(response.message, t('toast.processSaved'), t), 'success')
       }
     } catch (error) {
       showToast(error.message, 'error')
@@ -398,7 +399,7 @@ export default function App() {
         fetchStatus(),
         refreshProxyViews(),
       ])
-      showToast(response.message || t('toast.poolSaved'), 'success')
+      showToast(backendActionMessage(response.message, t('toast.poolSaved'), t), 'success')
     } catch (error) {
       showToast(error.message, 'error')
     }
@@ -457,7 +458,7 @@ export default function App() {
     }
 
     try {
-      await apiCall(
+      const response = await apiCall(
         isContent ? 'subs/content' : 'subs',
         {
           method: 'POST',
@@ -470,7 +471,7 @@ export default function App() {
         'addSub'
       )
       await Promise.all([fetchSubs(), refreshProxyViews()])
-      showToast(t('toast.subAdded'), 'success')
+      showToast(backendActionMessage(response.message, t('toast.subAdded'), t, true), 'success')
       return true
     } catch (error) {
       showToast(error.message, 'error')
@@ -480,9 +481,9 @@ export default function App() {
 
   const handleDeleteSubscription = useCallback(async (url) => {
     try {
-      await apiCall('subs', { method: 'DELETE', body: JSON.stringify({ url }) }, 'deleteSub')
+      const response = await apiCall('subs', { method: 'DELETE', body: JSON.stringify({ url }) }, 'deleteSub')
       await Promise.all([fetchSubs(), refreshProxyViews()])
-      showToast(t('toast.subDeleted'), 'success')
+      showToast(backendActionMessage(response.message, t('toast.subDeleted'), t, true), 'success')
     } catch (error) {
       showToast(error.message, 'error')
     }
@@ -501,13 +502,13 @@ export default function App() {
     }
 
     try {
-      await apiCall(
+      const response = await apiCall(
         'subs',
         { method: 'PUT', body: JSON.stringify({ old_url: oldUrl, new_url: newUrl }) },
         'replaceSub'
       )
       await Promise.all([fetchSubs(), refreshProxyViews()])
-      showToast(t('toast.subReplaced'), 'success')
+      showToast(backendActionMessage(response.message, t('toast.subReplaced'), t, true), 'success')
       return true
     } catch (replaceError) {
       showToast(replaceError.message, 'error')
@@ -520,7 +521,7 @@ export default function App() {
       const response = await apiCall('subs/refresh', { method: 'POST' }, 'refreshSubs')
       await Promise.all([fetchSubs(), refreshProxyViews()])
       const expired = /失效|expired/i.test(response.message || '')
-      showToast(response.message || t('subs.refreshed'), expired ? 'info' : 'success')
+      showToast(backendActionMessage(response.message, t('subs.refreshed'), t), expired ? 'info' : 'success')
     } catch (error) {
       showToast(error.message, 'error')
     }
@@ -657,7 +658,7 @@ export default function App() {
     try {
       const editing = editingNodeTag !== null
       const requestPayload = editing ? { original_tag: editingNodeTag, ...payload } : payload
-      await apiCall(
+      const response = await apiCall(
         'nodes',
         { method: editing ? 'PUT' : 'POST', body: JSON.stringify(requestPayload) },
         editing ? 'updateNode' : 'addNode'
@@ -666,7 +667,7 @@ export default function App() {
       setEditingNodeTag(null)
       setNodeForm({ ...EMPTY_NODE_FORM, ...nodeTypeDefaults(nodeType) })
       await Promise.all([fetchNodes(), refreshProxyViews()])
-      showToast(editing ? t('toast.nodeUpdated') : t('toast.nodeAdded'), 'success')
+      showToast(backendActionMessage(response.message, editing ? t('toast.nodeUpdated') : t('toast.nodeAdded'), t, true), 'success')
     } catch (error) {
       showToast(error.message, 'error')
     }
@@ -674,9 +675,9 @@ export default function App() {
 
   const handleDeleteNode = useCallback(async (tag) => {
     try {
-      await apiCall('nodes', { method: 'DELETE', body: JSON.stringify({ tag }) }, 'deleteNode')
+      const response = await apiCall('nodes', { method: 'DELETE', body: JSON.stringify({ tag }) }, 'deleteNode')
       await Promise.all([fetchNodes(), refreshProxyViews()])
-      showToast(t('toast.nodeDeleted'), 'success')
+      showToast(backendActionMessage(response.message, t('toast.nodeDeleted'), t, true), 'success')
     } catch (error) {
       showToast(error.message, 'error')
     }

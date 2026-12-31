@@ -3,6 +3,7 @@ use serde_json::{json, Map, Value as JsonValue};
 use std::sync::Arc;
 use tracing::warn;
 
+use crate::handlers::restoring_proxy_suffix;
 use crate::models::{
     ApiResponse, DeleteNodeRequest, ManualNodeInfo, NodeInventory, NodeRequest, UpdateNodeRequest,
 };
@@ -411,7 +412,10 @@ pub async fn add_node(
     .await
     {
         Ok(_) if was_running => Ok(success_no_data("Node added and sing-box restarted")),
-        Ok(_) => Ok(success_no_data("Node added")),
+        Ok(_) => Ok(success_no_data(format!(
+            "Node added{}",
+            restoring_proxy_suffix(&state).await
+        ))),
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -487,7 +491,10 @@ pub async fn update_node(
     .await
     {
         Ok(_) if was_running => Ok(success_no_data("Node updated and sing-box restarted")),
-        Ok(_) => Ok(success_no_data("Node updated")),
+        Ok(_) => Ok(success_no_data(format!(
+            "Node updated{}",
+            restoring_proxy_suffix(&state).await
+        ))),
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -528,7 +535,10 @@ pub async fn delete_node(
     .await
     {
         Ok(_) if was_running => Ok(success_no_data("Node deleted and sing-box restarted")),
-        Ok(_) => Ok(success_no_data("Node deleted")),
+        Ok(_) => Ok(success_no_data(format!(
+            "Node deleted{}",
+            restoring_proxy_suffix(&state).await
+        ))),
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }

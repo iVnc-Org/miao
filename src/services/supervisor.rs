@@ -70,7 +70,7 @@ struct Observation {
     phase: RuntimePhase,
     runtime_error: Option<String>,
     epoch: u64,
-    config_lock_free: bool,
+    operation_free: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,6 +250,9 @@ impl SupervisorMachine {
             };
         }
         if self.next_at.is_none() {
+            if self.state == RecoveryState::Idle && !observation.operation_free {
+                return TickOutcome::default();
+            }
             if self.last_error.is_none() && observation.phase == RuntimePhase::Failed {
                 self.last_error = observation.runtime_error.as_deref().map(compact_reason);
             }
@@ -259,7 +262,7 @@ impl SupervisorMachine {
         let Some(next_at) = self.next_at else {
             return TickOutcome::default();
         };
-        if next_at > now || !observation.config_lock_free {
+        if next_at > now || !observation.operation_free {
             return TickOutcome::default();
         }
 
@@ -274,10 +277,6 @@ impl SupervisorMachine {
             start: Some(start),
             gave_up: false,
         }
-    }
-
-    fn start_may_be_due(&self, now: Instant) -> bool {
-        self.state == RecoveryState::Waiting && self.next_at.is_some_and(|next_at| next_at <= now)
     }
 
     fn api_state(&self) -> (RecoveryState, u32, Option<Instant>) {
@@ -317,8 +316,14 @@ impl Default for RecoveryRuntime {
 }
 
 impl RecoveryRuntime {
-    pub fn status(&self, now: Instant, unrecorded: bool) -> RecoveryStatus {
+    pub fn status(&self, now: Instant, unrecorded: bool, phase: RuntimePhase) -> RecoveryStatus {
         let (state, attempt, next_at) = self.machine.api_state();
+        let replacing_core = matches!(phase, RuntimePhase::Preparing | RuntimePhase::Starting);
+        let (state, next_at) = if state == RecoveryState::Waiting && replacing_core {
+            (RecoveryState::Starting, None)
+        } else {
+            (state, next_at)
+        };
         RecoveryStatus {
             state,
             attempt,
@@ -374,12 +379,15 @@ pub fn note_unexpected_exit(state: &AppState, signal: Option<i32>, error: String
     }
 }
 
-async fn observation(state: &Arc<AppState>, config_lock_free: bool) -> Observation {
+async fn observation(
+    state: &Arc<AppState>,
+    operation_free: bool,
+    core_running: bool,
+) -> Observation {
     let wanted = super::runtime::wanted_state(state).await;
     let config = state.config.read().await;
     let has_config = !config.nodes.is_empty() || !config.subs.is_empty();
     drop(config);
-    let core_running = super::singbox::sing_box_is_running(state).await;
     let runtime = state
         .runtime_status
         .lock()
@@ -395,7 +403,7 @@ async fn observation(state: &Arc<AppState>, config_lock_free: bool) -> Observati
         core_running,
         phase: runtime.phase,
         epoch: state.runtime_epoch.load(Ordering::SeqCst),
-        config_lock_free,
+        operation_free,
     }
 }
 
@@ -504,19 +512,26 @@ async fn reset_stale_start_phase(state: &Arc<AppState>) {
 async fn supervise_tick(state: &Arc<AppState>) {
     reset_stale_start_phase(state).await;
     let now = Instant::now();
-    let start_due = {
-        let recovery = state
-            .recovery
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        recovery.machine.start_may_be_due(now)
-    };
-    let config_update = if start_due {
-        state.config_update.try_lock().ok()
+    let core_running = super::singbox::sing_box_is_running(state).await;
+    let (config_update, lifecycle, operation_free) = if core_running {
+        (None, None, true)
     } else {
-        None
+        match state.config_update.try_lock() {
+            Ok(config_update) => match state.sing_lifecycle.try_lock() {
+                Ok(lifecycle) => (Some(config_update), Some(lifecycle), true),
+                Err(_) => (None, None, false),
+            },
+            Err(_) => (None, None, false),
+        }
     };
-    let observed = observation(state, config_update.is_some()).await;
+    let core_running = if operation_free && !core_running {
+        super::singbox::sing_box_is_running(state).await
+    } else {
+        core_running
+    };
+    let observed = observation(state, operation_free, core_running).await;
+    drop(lifecycle);
+    drop(config_update);
     let outcome = {
         let mut recovery = state
             .recovery
@@ -524,7 +539,6 @@ async fn supervise_tick(state: &Arc<AppState>) {
             .unwrap_or_else(|error| error.into_inner());
         recovery.machine.observe(observed, now)
     };
-    drop(config_update);
     if outcome.gave_up {
         warn!(attempts = MAX_ATTEMPTS, "sing-box recovery gave up");
     }
@@ -588,13 +602,64 @@ mod tests {
             phase: RuntimePhase::Failed,
             runtime_error: None,
             epoch: 0,
-            config_lock_free: true,
+            operation_free: true,
         }
     }
 
     fn start_due(machine: &mut SupervisorMachine, at: Instant) -> StartAttempt {
         let outcome = machine.observe(observation(), at);
         outcome.start.expect("start attempt must be due")
+    }
+
+    #[test]
+    fn an_operation_delays_only_a_series_that_has_not_begun() {
+        let start = Instant::now();
+        let mut machine = SupervisorMachine::new(timings());
+        let mut busy = observation();
+        busy.operation_free = false;
+
+        machine.observe(busy.clone(), start);
+        assert_eq!(machine.api_state().0, RecoveryState::Idle);
+        machine.observe(busy, start + Duration::from_secs(30));
+        assert_eq!(machine.api_state().0, RecoveryState::Idle);
+
+        machine.observe(observation(), start + Duration::from_secs(31));
+        assert_eq!(machine.api_state().0, RecoveryState::Waiting);
+        assert_eq!(machine.next_at, Some(start + Duration::from_secs(33)));
+    }
+
+    #[test]
+    fn a_crash_during_an_operation_is_reported_at_once_and_not_lost() {
+        let start = Instant::now();
+        let mut machine = SupervisorMachine::new(timings());
+        let mut busy = observation();
+        busy.operation_free = false;
+        machine.observe(busy.clone(), start);
+        assert_eq!(machine.api_state().0, RecoveryState::Idle);
+
+        machine.unexpected_exit("crash".into(), start + Duration::from_secs(1));
+        assert_eq!(machine.api_state().0, RecoveryState::Waiting);
+        assert_eq!(machine.next_at, Some(start + Duration::from_secs(3)));
+        machine.observe(busy, start + Duration::from_secs(2));
+        assert_eq!(machine.api_state().0, RecoveryState::Waiting);
+        assert_eq!(machine.next_at, Some(start + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn waiting_is_reported_as_starting_while_a_start_phase_replaces_the_core() {
+        let start = Instant::now();
+        let mut runtime = RecoveryRuntime::default();
+        runtime.machine.unexpected_exit("crash".into(), start);
+
+        let status = runtime.status(
+            start + Duration::from_millis(100),
+            false,
+            RuntimePhase::Starting,
+        );
+        assert_eq!(status.state, RecoveryState::Starting);
+        assert_eq!(status.attempt, 1);
+        assert_eq!(status.next_attempt_secs, None);
+        assert_eq!(status.last_error.as_deref(), Some("crash"));
     }
 
     #[test]
@@ -797,6 +862,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn held_config_and_lifecycle_locks_delay_a_new_series_without_losing_it() {
+        for hold_config in [true, false] {
+            let state = crate::test_support::app_state(crate::models::Config {
+                subs: vec!["https://example.com/sub".into()],
+                ..Default::default()
+            });
+            state.wanted_state.lock().await.state = crate::services::runtime::RuntimeState {
+                running: true,
+                user_stopped: false,
+            };
+            state.initializing.store(false, Ordering::SeqCst);
+            let config_guard = if hold_config {
+                Some(state.config_update.lock().await)
+            } else {
+                None
+            };
+            let lifecycle_guard = if hold_config {
+                None
+            } else {
+                Some(state.sing_lifecycle.lock().await)
+            };
+
+            supervise_tick(&state).await;
+            assert_eq!(
+                state
+                    .recovery
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .machine
+                    .state,
+                RecoveryState::Idle,
+                "hold_config={hold_config}"
+            );
+
+            drop(lifecycle_guard);
+            drop(config_guard);
+            supervise_tick(&state).await;
+            assert_eq!(
+                state
+                    .recovery
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .machine
+                    .state,
+                RecoveryState::Waiting,
+                "hold_config={hold_config}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn stale_preparing_and_starting_phases_are_reset_so_a_new_attempt_can_follow() {
         let state = crate::test_support::app_state(crate::models::Config::default());
         for phase in [RuntimePhase::Preparing, RuntimePhase::Starting] {
@@ -874,7 +990,7 @@ mod tests {
 
         let mut machine = SupervisorMachine::new(timings());
         let mut locked = observation();
-        locked.config_lock_free = false;
+        locked.operation_free = false;
         assert!(machine
             .observe(locked, start + Duration::from_secs(60))
             .start

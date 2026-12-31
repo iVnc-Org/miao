@@ -4,6 +4,7 @@ use std::{future::Future, net::IpAddr, sync::Arc, time::Instant};
 use tokio::time::Duration;
 
 use crate::error::AppError;
+use crate::handlers::restoring_proxy_suffix;
 use crate::models::{
     ApiResponse, ConnectivityResult, LastProxy, ModeRequest, ProxyMode, StatusData,
     DEFAULT_SOCKS_LISTEN, DEFAULT_SOCKS_PORT,
@@ -77,7 +78,7 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<ApiResponse<
         .recovery
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .status(Instant::now(), unrecorded);
+        .status(Instant::now(), unrecorded, runtime.phase);
     let mode = config.mode;
     let auto_switch = config.auto_switch;
     let node_health = if running {
@@ -461,7 +462,10 @@ pub async fn set_mode(
 
     match result {
         Ok(_) if was_running => Ok(success_no_data("Proxy mode updated and sing-box restarted")),
-        Ok(_) => Ok(success_no_data("Proxy mode updated")),
+        Ok(_) => Ok(success_no_data(format!(
+            "Proxy mode updated{}",
+            restoring_proxy_suffix(&state).await
+        ))),
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }

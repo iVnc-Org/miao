@@ -19,10 +19,34 @@ use crate::{
     responses::{status_error, success_no_data, HandlerResult},
     services::{
         config::{apply_persistent_config_change, SubFetchPolicy},
+        runtime,
         singbox::sing_box_is_running,
     },
     state::AppState,
 };
+
+fn restoring_proxy_suffix_for(
+    core_running: bool,
+    wanted_running: bool,
+    has_config: bool,
+) -> &'static str {
+    if !core_running && wanted_running && has_config {
+        "; the proxy is being restored automatically"
+    } else {
+        ""
+    }
+}
+
+pub(crate) async fn restoring_proxy_suffix(state: &Arc<AppState>) -> &'static str {
+    let config = state.config.read().await;
+    let has_config = !config.nodes.is_empty() || !config.subs.is_empty();
+    drop(config);
+    restoring_proxy_suffix_for(
+        sing_box_is_running(state).await,
+        runtime::wanted_state(state).await.running,
+        has_config,
+    )
+}
 
 /// 保存 `Config` 里某个子配置，并在需要时重启 sing-box。
 ///
@@ -69,7 +93,24 @@ where
         Ok(_) if was_running => Ok(success_no_data(format!(
             "{label} saved and sing-box restarted"
         ))),
-        Ok(_) => Ok(success_no_data(format!("{label} saved"))),
+        Ok(_) => Ok(success_no_data(format!(
+            "{label} saved{}",
+            restoring_proxy_suffix(state).await
+        ))),
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn restoring_suffix_requires_a_down_wanted_core_and_remaining_config() {
+        assert_eq!(
+            super::restoring_proxy_suffix_for(false, true, true),
+            "; the proxy is being restored automatically"
+        );
+        assert_eq!(super::restoring_proxy_suffix_for(false, false, true), "");
+        assert_eq!(super::restoring_proxy_suffix_for(true, true, true), "");
+        assert_eq!(super::restoring_proxy_suffix_for(false, true, false), "");
     }
 }

@@ -19,6 +19,7 @@ import {
   validateUuid,
   validateVlessFlow,
   buildTransportPayload,
+  backendActionMessage,
 } from './utils.js'
 import { translate } from './i18n.jsx'
 
@@ -74,6 +75,34 @@ describe('validation', () => {
     expect(translateError(t, 'validation.subProtocol')).toBe('Subscription URL must use HTTP or HTTPS')
     expect(translateError(t, { key: 'validation.credentialLong', vars: { label: 'fields.username' } }))
       .toBe('Username is too long (256 characters max)')
+  })
+})
+
+
+describe('backend action messages', () => {
+  const zh = (key, vars) => translate('zh', key, vars)
+  const en = (key, vars) => translate('en', key, vars)
+  const suffix = '; the proxy is being restored automatically'
+
+  it('joins a restoring suffix through the translation in both languages', () => {
+    expect(backendActionMessage(`Node added${suffix}`, '节点已添加', zh, true))
+      .toBe('节点已添加，代理正在自动恢复')
+    expect(backendActionMessage(`Node added${suffix}`, 'Node added', en, true))
+      .toBe('Node added; the proxy is being restored automatically')
+  })
+
+  it('passes messages through or uses the fallback according to useFallback', () => {
+    expect(backendActionMessage('Node added and sing-box restarted', '节点已添加', zh, false))
+      .toBe('Node added and sing-box restarted')
+    expect(backendActionMessage('Node added and sing-box restarted', '节点已添加', zh, true))
+      .toBe('节点已添加')
+    expect(backendActionMessage(null, '节点已添加', zh, false)).toBe('节点已添加')
+    expect(backendActionMessage(undefined, 'Node added', en, true)).toBe('Node added')
+  })
+
+  it('passes the Chinese refresh answer through unchanged', () => {
+    expect(backendActionMessage('订阅已刷新，代理正在自动恢复', '订阅已刷新', zh, false))
+      .toBe('订阅已刷新，代理正在自动恢复')
   })
 })
 

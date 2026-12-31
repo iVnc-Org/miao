@@ -2,6 +2,7 @@ use axum::{extract::State, http::StatusCode, response::Json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+use crate::handlers::restoring_proxy_suffix;
 use crate::models::{
     ApiResponse, ContentSubRequest, ReplaceSubRequest, SubRequest, SubState, SubStatus,
 };
@@ -120,7 +121,10 @@ pub async fn add_sub(
                 Ok(success_no_data("Subscription added and sing-box started"))
             }
         }
-        Ok(_) => Ok(success_no_data("Subscription added")),
+        Ok(_) => Ok(success_no_data(format!(
+            "Subscription added{}",
+            restoring_proxy_suffix(&state).await
+        ))),
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -267,7 +271,10 @@ pub async fn add_sub_content(
             "Local subscription added and sing-box started",
         ));
     }
-    Ok(success_no_data("Local subscription added"))
+    Ok(success_no_data(format!(
+        "Local subscription added{}",
+        restoring_proxy_suffix(&state).await
+    )))
 }
 
 pub async fn delete_sub(
@@ -317,7 +324,10 @@ pub async fn delete_sub(
                 Ok(success_no_data("Subscription deleted and sing-box started"))
             }
         }
-        Ok(_) => Ok(success_no_data("Subscription deleted")),
+        Ok(_) => Ok(success_no_data(format!(
+            "Subscription deleted{}",
+            restoring_proxy_suffix(&state).await
+        ))),
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -427,7 +437,21 @@ pub async fn replace_sub(
             "Subscription replaced and sing-box started",
         ));
     }
-    Ok(success_no_data("Subscription replaced"))
+    Ok(success_no_data(format!(
+        "Subscription replaced{}",
+        restoring_proxy_suffix(&state).await
+    )))
+}
+
+fn refresh_success_message(was_running: bool, expired: bool, restoring: bool) -> &'static str {
+    match (was_running, expired) {
+        (true, true) => "订阅链接已失效，继续使用上次获取的节点，sing-box 已重启",
+        (true, false) => "订阅已刷新，sing-box 已重启",
+        (false, true) if restoring => "订阅链接已失效，继续使用上次获取的节点，代理正在自动恢复",
+        (false, true) => "订阅链接已失效，继续使用上次获取的节点，代理保持停止",
+        (false, false) if restoring => "订阅已刷新，代理正在自动恢复",
+        (false, false) => "订阅已刷新，代理保持停止",
+    }
 }
 
 pub async fn refresh_subs(State(state): State<Arc<AppState>>) -> HandlerResult {
@@ -465,16 +489,12 @@ pub async fn refresh_subs(State(state): State<Arc<AppState>>) -> HandlerResult {
                 }
             }
             let expired = outcome.any_expired;
-            match (was_running, expired) {
-                (true, true) => Ok(success_no_data(
-                    "订阅链接已失效，继续使用上次获取的节点，sing-box 已重启",
-                )),
-                (true, false) => Ok(success_no_data("订阅已刷新，sing-box 已重启")),
-                (false, true) => Ok(success_no_data(
-                    "订阅链接已失效，继续使用上次获取的节点，代理保持停止",
-                )),
-                (false, false) => Ok(success_no_data("订阅已刷新，代理保持停止")),
-            }
+            let restoring = !was_running && runtime::wanted_state(&state).await.running;
+            Ok(success_no_data(refresh_success_message(
+                was_running,
+                expired,
+                restoring,
+            )))
         }
         Err(e) => Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
@@ -520,6 +540,26 @@ mod tests {
         assert_eq!(
             super::subscription_change_should_start(&state, &existing).await,
             (false, false)
+        );
+    }
+
+    #[test]
+    fn refresh_message_reflects_running_restoring_and_stopped_states() {
+        assert_eq!(
+            super::refresh_success_message(false, false, true),
+            "订阅已刷新，代理正在自动恢复"
+        );
+        assert_eq!(
+            super::refresh_success_message(false, true, true),
+            "订阅链接已失效，继续使用上次获取的节点，代理正在自动恢复"
+        );
+        assert_eq!(
+            super::refresh_success_message(false, false, false),
+            "订阅已刷新，代理保持停止"
+        );
+        assert_eq!(
+            super::refresh_success_message(true, false, false),
+            "订阅已刷新，sing-box 已重启"
         );
     }
 

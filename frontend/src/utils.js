@@ -10,6 +10,15 @@ export const CONNECTIVITY_SITES = [
   { name: 'Bilibili', url: 'https://www.bilibili.com' },
 ]
 
+export const RESTORING_SUFFIX = '; the proxy is being restored automatically'
+
+export function backendActionMessage(message, fallback, t, useFallback = false) {
+  if (message?.endsWith(RESTORING_SUFFIX)) {
+    return t('toast.proxyRestoringMessage', { message: fallback })
+  }
+  return useFallback ? fallback : message || fallback
+}
+
 export const EMPTY_NODE_FORM = {
   tag: '',
   server: '',
