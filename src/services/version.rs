@@ -725,9 +725,9 @@ pub async fn get_version_info(state: &Arc<AppState>) -> VersionInfo {
 
     let asset_name = current_arch_asset_name().unwrap_or("");
 
-    match fetch_latest_release(&state.http_client, state).await {
+    match fetch_latest_release(&state.external_client, state).await {
         Ok(release) => {
-            let latest = resolve_latest_version(&state.http_client, &release).await;
+            let latest = resolve_latest_version(&state.external_client, &release).await;
             let has_update = release_is_newer_than_current(&base.current, &latest);
             let download_url = if asset_name.is_empty() {
                 None
@@ -886,7 +886,7 @@ async fn upgrade_binary(state: &Arc<AppState>, run: &UpgradeRun) -> AppResult<St
     invalidate_release_cache(state).await;
     ensure_running(state, run.attempt)?;
     let release = fetch_release_json_with_proxy(
-        &state.http_client,
+        &state.external_client,
         RELEASE_API_URL,
         &run.proxy,
         Some((state, run.attempt)),
@@ -895,7 +895,7 @@ async fn upgrade_binary(state: &Arc<AppState>, run: &UpgradeRun) -> AppResult<St
     let current = current_version();
     ensure_running(state, run.attempt)?;
     let latest = match fetch_release_json_with_proxy::<GitHubCommit>(
-        &state.http_client,
+        &state.external_client,
         RELEASE_COMMIT_API_URL,
         &run.proxy,
         Some((state, run.attempt)),
@@ -936,7 +936,7 @@ async fn upgrade_binary(state: &Arc<AppState>, run: &UpgradeRun) -> AppResult<St
         &format!("Checking download access and checksum (GitHub, fallback {fallback})"),
     )?;
     let expected_hex =
-        fetch_checksum_hex_retried(&state.http_client, &checksum_url, state, run).await?;
+        fetch_checksum_hex_retried(&state.external_client, &checksum_url, state, run).await?;
 
     let temp_path = run.temp_path.as_path();
 
@@ -955,7 +955,7 @@ async fn upgrade_binary(state: &Arc<AppState>, run: &UpgradeRun) -> AppResult<St
         &format!("Downloading binary (GitHub, fallback {fallback})"),
     )?;
     download_binary_streaming_retried(
-        &state.http_client,
+        &state.external_client,
         &binary_url,
         binary_asset.size,
         &expected_hex,

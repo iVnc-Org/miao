@@ -19,6 +19,81 @@ export function backendActionMessage(message, fallback, t, useFallback = false) 
   return useFallback ? fallback : message || fallback
 }
 
+
+export function shortenForeignText(value, maxLength = 48) {
+  const text = String(value ?? '')
+  const chars = Array.from(text)
+  return chars.length > maxLength ? `${chars.slice(0, maxLength - 1).join('')}…` : text
+}
+
+export function subFailureText(failure, t) {
+  const kind = failure?.kind || 'unknown'
+  const status = failure?.http_status ?? ''
+  const node = failure?.node ? shortenForeignText(failure.node) : ''
+  switch (kind) {
+    case 'link_gone':
+      return t(status ? 'subs.failureLinkGone' : 'subs.failureLinkGoneNoStatus', { status })
+    case 'access_denied':
+      return t(status ? 'subs.failureAccessDenied' : 'subs.failureAccessDeniedNoStatus', { status })
+    case 'rate_limited':
+      return t(status ? 'subs.failureRateLimited' : 'subs.failureRateLimitedNoStatus', { status })
+    case 'provider_error':
+      return t(status ? 'subs.failureProviderError' : 'subs.failureProviderErrorNoStatus', { status })
+    case 'no_nodes':
+      return t('subs.failureNoNodes')
+    case 'dns':
+      return node ? t('subs.failureDnsNode', { node }) : t('subs.failureDns')
+    case 'certificate':
+      return t('subs.failureCertificate')
+    case 'connect':
+      return node ? t('subs.failureConnectNode', { node }) : t('subs.failureConnect')
+    case 'timeout':
+      return node ? t('subs.failureTimeoutNode', { node }) : t('subs.failureTimeout')
+    case 'node_dead':
+      return t('subs.failureNodeDead', { node: node || t('subs.currentNodeFallback') })
+    case 'no_network':
+      return t('subs.failureNoNetwork')
+    case 'local':
+      return t('subs.failureLocal')
+    default:
+      return t('subs.failureUnknown')
+  }
+}
+
+function sameFailure(failures) {
+  if (!failures.length) return null
+  const first = JSON.stringify(failures[0].failure || null)
+  return failures.every((entry) => JSON.stringify(entry.failure || null) === first)
+    ? failures[0].failure
+    : null
+}
+
+export function refreshToast(data, t, retainedNodes = 0) {
+  const failures = Array.isArray(data?.failed) ? data.failed : []
+  let message
+  if (failures.length === 0) {
+    message = t('subs.refreshed')
+    if (data?.nodes_changed === false) message += t('subs.refreshNoChangeSuffix')
+  } else if (failures.length === 1) {
+    message = subFailureText(failures[0].failure, t)
+  } else {
+    message = t('subs.refreshSeveralFailed', { total: data?.total ?? failures.length, count: failures.length })
+    const shared = sameFailure(failures)
+    if (shared) message += `${t('subs.sharedFailureSeparator')}${subFailureText(shared, t)}`
+  }
+  if (failures.length > 0 && retainedNodes > 0) message += t('subs.refreshRetainedSuffix')
+  if (data?.selection_lost) {
+    message += t('subs.selectionLost', {
+      previous: shortenForeignText(data.selection_lost.previous),
+      current: shortenForeignText(data.selection_lost.current),
+    })
+  }
+  return {
+    message,
+    tone: failures.length === 0 ? 'success' : retainedNodes > 0 ? 'info' : 'error',
+  }
+}
+
 export const EMPTY_NODE_FORM = {
   tag: '',
   server: '',
@@ -275,9 +350,9 @@ export function maskSubscription(url) {
   try {
     const parsed = new URL(url)
     const compactPath = parsed.pathname.length > 12 ? `...${parsed.pathname.slice(-8)}` : parsed.pathname
-    return `${parsed.hostname}${compactPath || ''}`
+    return shortenForeignText(`${parsed.hostname}${compactPath || ''}`)
   } catch {
-    return url.length > 28 ? `${url.slice(0, 24)}...` : url
+    return shortenForeignText(url, 28)
   }
 }
 

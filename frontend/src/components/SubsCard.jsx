@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { Button, SectionCard } from './ui.jsx'
 import { SubscriptionModal } from './modals.jsx'
-import { classNames, maskSubscription } from '../utils.js'
+import { classNames, maskSubscription, subFailureText } from '../utils.js'
 import { useI18n } from '../i18n.jsx'
 
 function subscriptionStatus(sub, t) {
@@ -38,14 +38,16 @@ function subscriptionStatus(sub, t) {
           ? t('subs.statusCachedLocal', { count: sub.node_count })
           : t('subs.statusCachedRemote', { count: sub.node_count }),
       }
-    case 'expired':
+    case 'expired': {
+      const retention = sub.node_count > 0
+        ? t('subs.stillUsingNodes', { count: sub.node_count })
+        : t('subs.noNodesYet')
       return {
-        tone: 'warning',
-        icon: CircleAlert,
-        text: sub.local
-          ? t('subs.statusExpiredLocal', { count: sub.node_count })
-          : t('subs.statusExpiredRemote', { count: sub.node_count }),
+        tone: sub.node_count > 0 ? 'warning' : 'error',
+        icon: sub.node_count > 0 ? CircleAlert : CircleX,
+        text: `${subFailureText(sub.failure, t)}${t('subs.rowReasonJoiner')}${retention}`,
       }
+    }
     default:
       return {
         tone: 'pending',
@@ -75,7 +77,7 @@ const SubRow = memo(function SubRow({ sub, disabled, onDelete, onStartReplace, t
       </div>
       <div className="list-row-content">
         <div className="list-row-title">{title}</div>
-        <div className={classNames('list-row-meta', status.tone)} title={status.text}>{status.text}</div>
+        <div className={classNames('list-row-meta', status.tone)}>{status.text}</div>
         {sub.details?.length > 0 && <details className="subscription-details">
           <summary>{t('subs.details')}</summary>
           <ul>{sub.details.map((detail, index) => <li key={index}>{formatDetail(detail, t)}</li>)}</ul>

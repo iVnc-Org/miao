@@ -36,6 +36,130 @@ impl<T: Serialize> ApiResponse<T> {
     }
 }
 
+/// 订阅刷新失败的结构化原因。`Unknown` 只用于读取更新版本写出的缓存。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubFailureKind {
+    LinkGone,
+    AccessDenied,
+    RateLimited,
+    ProviderError,
+    NoNodes,
+    Dns,
+    Certificate,
+    Connect,
+    Timeout,
+    NodeDead,
+    NoNetwork,
+    Local,
+    #[default]
+    Unknown,
+}
+
+impl SubFailureKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LinkGone => "link_gone",
+            Self::AccessDenied => "access_denied",
+            Self::RateLimited => "rate_limited",
+            Self::ProviderError => "provider_error",
+            Self::NoNodes => "no_nodes",
+            Self::Dns => "dns",
+            Self::Certificate => "certificate",
+            Self::Connect => "connect",
+            Self::Timeout => "timeout",
+            Self::NodeDead => "node_dead",
+            Self::NoNetwork => "no_network",
+            Self::Local => "local",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "link_gone" => Self::LinkGone,
+            "access_denied" => Self::AccessDenied,
+            "rate_limited" => Self::RateLimited,
+            "provider_error" => Self::ProviderError,
+            "no_nodes" => Self::NoNodes,
+            "dns" => Self::Dns,
+            "certificate" => Self::Certificate,
+            "connect" => Self::Connect,
+            "timeout" => Self::Timeout,
+            "node_dead" => Self::NodeDead,
+            "no_network" => Self::NoNetwork,
+            "local" => Self::Local,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl Serialize for SubFailureKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SubFailureKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::parse(&value))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubFailure {
+    pub kind: SubFailureKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+}
+
+impl SubFailure {
+    pub fn new(kind: SubFailureKind) -> Self {
+        Self {
+            kind,
+            http_status: None,
+            node: None,
+        }
+    }
+
+    pub fn http(kind: SubFailureKind, status: u16) -> Self {
+        Self {
+            kind,
+            http_status: Some(status),
+            node: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SubFailureData {
+    pub failure: SubFailure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RefreshFailure {
+    pub host: String,
+    pub failure: SubFailure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SelectionLost {
+    pub previous: String,
+    pub current: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RefreshSubsData {
+    pub failed: Vec<RefreshFailure>,
+    pub total: usize,
+    pub nodes_changed: bool,
+    pub core_restarted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_lost: Option<SelectionLost>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeHealthState {
@@ -133,6 +257,9 @@ pub struct SubStatus {
     pub state: SubState,
     pub node_count: usize,
     pub details: Vec<String>,
+    /// 上次抓取失败的原因；缺失表示原因未知（例如旧版本写出的缓存）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<SubFailure>,
     /// 只用于真正需要用户处理的问题（例如部分节点解析失败）。
     /// 链接失效不填这里，否则前端会渲染成红色异常。
     #[serde(skip_serializing_if = "Option::is_none")]

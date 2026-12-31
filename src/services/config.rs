@@ -6,7 +6,6 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::time::Duration;
 use tracing::{error, info, warn};
 
 use crate::error::{AppError, AppResult};
@@ -16,7 +15,7 @@ use crate::models::{
 };
 use crate::paths::{data_dir, data_file};
 use crate::services::{
-    proxy::restore_last_proxy,
+    proxy::{load_last_proxy, restore_last_proxy},
     share_ports::{
         allocate_share_ports, load_share_port_map, reserved_system_ports, save_share_port_map,
         share_inbound_tag, SharePortGroup, SharePortMap,
@@ -29,7 +28,7 @@ use crate::services::{
         hydrate_sub_status, is_local_subscription, load_sub_nodes, save_sub_nodes, StoredNode,
         SubNodeStore,
     },
-    subscription::{fetch_sub, parse_subscription_text},
+    subscription::{parse_subscription_text, SubFetchFailure},
     write_file_atomic,
 };
 use crate::state::AppState;
@@ -282,43 +281,18 @@ pub async fn restore_config_from_cache(config: &Config, state: &Arc<AppState>) -
     Ok(())
 }
 
-pub async fn regenerate_and_restart_runtime(
+async fn regenerate_and_restart_runtime_with_epoch(
     config: &Config,
     state: &Arc<AppState>,
     policy: SubFetchPolicy,
+    epoch: u64,
 ) -> AppResult<GenOutcome> {
-    let epoch = state
-        .runtime_epoch
-        .load(std::sync::atomic::Ordering::SeqCst);
-    let outcome = gen_config(config, state, policy)
+    let outcome = gen_config_with_epoch(config, state, policy, epoch)
         .await
         .map_err(|e| AppError::context("Failed to regenerate config", e))?;
     info!("Config regenerated successfully");
-
-    super::routing::cancellable(state, epoch, validate_sing_box_config())
-        .await
-        .map_err(|e| AppError::context("Config validation failed, not restarting", e))?;
-
-    let (_, plan, _) = super::routing::read_plan().await?;
-    super::routing::cancellable(state, epoch, super::firewall::Fw3Rules::preflight(&plan))
-        .await
-        .map_err(|e| AppError::context("Firewall preparation failed, not restarting", e))?;
-
-    super::routing::cancellable(state, epoch, super::openwrt_dns::preflight(config)).await?;
-
-    stop_sing_internal(state).await?;
-
-    start_sing_internal(state)
-        .await
-        .map_err(|e| AppError::context("Failed to restart sing-box", e))?;
-    info!("sing-box restarted successfully");
-
+    restart_generated_runtime(config, state, epoch).await?;
     Ok(outcome)
-}
-
-pub(crate) async fn outcome_from_current_store(config: &Config) -> GenOutcome {
-    let store = load_sub_nodes().await;
-    gen_outcome_from_store(config, &store)
 }
 
 pub async fn finalize_started_config(config: &Config, state: &Arc<AppState>, outcome: &GenOutcome) {
@@ -329,6 +303,26 @@ pub async fn finalize_started_config(config: &Config, state: &Arc<AppState>, out
     restore_last_proxy(state).await;
 }
 
+fn config_warning(config: &Config, outcome: &GenOutcome) -> Option<String> {
+    // 只有"一个节点都没有"才是需要用户处理的状态。链接失效但仍有缓存节点
+    // 是常态（链接本就只有几分钟有效期），不能报成告警——前端会把 warning
+    // 渲染成红色 toast。失效状态只体现在订阅行上。
+    if outcome.has_sub_nodes() || config.subs.is_empty() {
+        None
+    } else {
+        Some("订阅节点缓存为空，请点击刷新订阅".to_string())
+    }
+}
+
+async fn update_config_warning_without_cache(
+    config: &Config,
+    state: &Arc<AppState>,
+    outcome: &GenOutcome,
+) {
+    *state.config_source.lock().await = Some("generated".to_string());
+    *state.config_warning.lock().await = config_warning(config, outcome);
+}
+
 async fn update_config_warning(config: &Config, state: &Arc<AppState>, outcome: &GenOutcome) {
     *state.config_source.lock().await = Some("generated".to_string());
 
@@ -336,15 +330,25 @@ async fn update_config_warning(config: &Config, state: &Arc<AppState>, outcome: 
         save_config_cache(config).await;
     }
 
-    // 只有"一个节点都没有"才是需要用户处理的状态。链接失效但仍有缓存节点
-    // 是常态（链接本就只有几分钟有效期），不能报成告警——前端会把 warning
-    // 渲染成红色 toast。失效状态只体现在订阅行上。
-    let warning = if outcome.has_sub_nodes() || config.subs.is_empty() {
-        None
-    } else {
-        Some("订阅节点缓存为空，请点击刷新订阅".to_string())
-    };
-    *state.config_warning.lock().await = warning;
+    *state.config_warning.lock().await = config_warning(config, outcome);
+}
+
+async fn regenerate_without_restart_runtime_with_epoch(
+    config: &Config,
+    state: &Arc<AppState>,
+    policy: SubFetchPolicy,
+    epoch: u64,
+) -> AppResult<GenOutcome> {
+    let outcome = gen_config_with_epoch(config, state, policy, epoch)
+        .await
+        .map_err(|e| AppError::context("Failed to regenerate config", e))?;
+    info!("Config regenerated successfully");
+
+    super::routing::cancellable(state, epoch, validate_sing_box_config())
+        .await
+        .map_err(|e| AppError::context("Config validation failed", e))?;
+
+    Ok(outcome)
 }
 
 pub async fn regenerate_without_restart_runtime(
@@ -352,16 +356,10 @@ pub async fn regenerate_without_restart_runtime(
     state: &Arc<AppState>,
     policy: SubFetchPolicy,
 ) -> AppResult<GenOutcome> {
-    let outcome = gen_config(config, state, policy)
-        .await
-        .map_err(|e| AppError::context("Failed to regenerate config", e))?;
-    info!("Config regenerated successfully");
-
-    validate_sing_box_config()
-        .await
-        .map_err(|e| AppError::context("Config validation failed", e))?;
-
-    Ok(outcome)
+    let epoch = state
+        .runtime_epoch
+        .load(std::sync::atomic::Ordering::SeqCst);
+    regenerate_without_restart_runtime_with_epoch(config, state, policy, epoch).await
 }
 
 pub(crate) async fn read_existing_sing_box_config() -> AppResult<serde_json::Value> {
@@ -416,35 +414,64 @@ pub(crate) fn extract_share_bindings_from_sing_box(
     bindings
 }
 
+fn activation_is_superseded(state: &Arc<AppState>, epoch: u64) -> bool {
+    !super::routing::is_current(state, epoch)
+}
+
+async fn discard_superseded_activation(state: &Arc<AppState>, epoch: u64) -> bool {
+    if !activation_is_superseded(state, epoch) {
+        return false;
+    }
+    for name in ["config.json", "routing.json"] {
+        let _ = tokio::fs::remove_file(get_sing_box_home().join(name)).await;
+    }
+    true
+}
+
 pub async fn apply_config_change(
     state: &Arc<AppState>,
     old_config: &Config,
     new_config: &Config,
     policy: SubFetchPolicy,
-) -> AppResult<()> {
+) -> AppResult<GenOutcome> {
     let epoch = state
         .runtime_epoch
         .load(std::sync::atomic::Ordering::SeqCst);
+    apply_config_change_with_epoch(state, old_config, new_config, policy, epoch).await
+}
+
+pub(crate) async fn apply_config_change_with_epoch(
+    state: &Arc<AppState>,
+    old_config: &Config,
+    new_config: &Config,
+    policy: SubFetchPolicy,
+    epoch: u64,
+) -> AppResult<GenOutcome> {
     let persisted_new_config = new_config.clone();
     let previous_sub_nodes = load_sub_nodes().await;
 
     if config_has_no_nodes(new_config) {
-        return apply_no_node_config(
+        apply_no_node_config(
             state,
             old_config,
             persisted_new_config,
             &previous_sub_nodes,
             true,
         )
-        .await;
+        .await?;
+        return Ok(GenOutcome {
+            sub_nodes: 0,
+            nodes_changed: false,
+            failures: Vec::new(),
+        });
     }
 
-    match regenerate_and_restart_runtime(new_config, state, policy).await {
+    match regenerate_and_restart_runtime_with_epoch(new_config, state, policy, epoch).await {
         Ok(outcome) => match save_config_to(&state.config_path, &persisted_new_config).await {
             Ok(()) => {
                 *state.config.write().await = persisted_new_config;
                 finalize_started_config(new_config, state, &outcome).await;
-                Ok(())
+                Ok(outcome)
             }
             Err(save_err) => {
                 error!(error = %save_err, "Runtime config applied but persistent config write failed, attempting runtime rollback");
@@ -452,10 +479,7 @@ pub async fn apply_config_change(
                     .await
                     .err()
                     .map(|error| error.to_string());
-                if !super::routing::is_current(state, epoch) {
-                    for name in ["config.json", "routing.json"] {
-                        let _ = tokio::fs::remove_file(get_sing_box_home().join(name)).await;
-                    }
+                if discard_superseded_activation(state, epoch).await {
                     return Err(AppError::context(
                         "Configuration persistence superseded",
                         save_err,
@@ -488,12 +512,7 @@ pub async fn apply_config_change(
                 .await
                 .err()
                 .map(|error| error.to_string());
-            if !super::routing::is_current(state, epoch) {
-                // The next request owns activation. Do not undo an explicit Stop by
-                // restarting the old core, or leave the cancelled candidate reusable.
-                for name in ["config.json", "routing.json"] {
-                    let _ = tokio::fs::remove_file(get_sing_box_home().join(name)).await;
-                }
+            if discard_superseded_activation(state, epoch).await {
                 return Err(AppError::context(
                     "Configuration activation superseded",
                     apply_err,
@@ -530,10 +549,23 @@ pub async fn apply_persistent_config_change(
     policy: SubFetchPolicy,
 ) -> AppResult<GenOutcome> {
     if restart_if_running {
-        apply_config_change(state, old_config, new_config, policy).await?;
-        return Ok(outcome_from_current_store(new_config).await);
+        return apply_config_change(state, old_config, new_config, policy).await;
     }
     apply_stopped_config_change(state, old_config, new_config, policy).await
+}
+
+pub(crate) async fn apply_persistent_config_change_with_epoch(
+    state: &Arc<AppState>,
+    old_config: &Config,
+    new_config: &Config,
+    restart_if_running: bool,
+    policy: SubFetchPolicy,
+    epoch: u64,
+) -> AppResult<GenOutcome> {
+    if restart_if_running {
+        return apply_config_change_with_epoch(state, old_config, new_config, policy, epoch).await;
+    }
+    apply_stopped_config_change_with_epoch(state, old_config, new_config, policy, epoch).await
 }
 
 async fn rollback_stopped_config_change(
@@ -567,6 +599,19 @@ pub(crate) async fn apply_stopped_config_change(
     new_config: &Config,
     policy: SubFetchPolicy,
 ) -> AppResult<GenOutcome> {
+    let epoch = state
+        .runtime_epoch
+        .load(std::sync::atomic::Ordering::SeqCst);
+    apply_stopped_config_change_with_epoch(state, old_config, new_config, policy, epoch).await
+}
+
+pub(crate) async fn apply_stopped_config_change_with_epoch(
+    state: &Arc<AppState>,
+    old_config: &Config,
+    new_config: &Config,
+    policy: SubFetchPolicy,
+    epoch: u64,
+) -> AppResult<GenOutcome> {
     let persisted_new_config = new_config.clone();
     let previous_sub_nodes = load_sub_nodes().await;
 
@@ -581,11 +626,12 @@ pub(crate) async fn apply_stopped_config_change(
         .await?;
         return Ok(GenOutcome {
             sub_nodes: 0,
-            any_expired: false,
+            nodes_changed: false,
+            failures: Vec::new(),
         });
     }
 
-    match regenerate_without_restart_runtime(new_config, state, policy).await {
+    match regenerate_without_restart_runtime_with_epoch(new_config, state, policy, epoch).await {
         Ok(outcome) => match save_config_to(&state.config_path, &persisted_new_config).await {
             Ok(()) => {
                 *state.config.write().await = persisted_new_config;
@@ -722,8 +768,6 @@ pub enum SubFetchPolicy {
     /// 仅当缓存里一个节点都没有时抓一次（首装、用户删了 ~/.miao、缓存 schema 升级）。
     /// 这是唯一无需用户手势即可联网的路径。
     CacheOrBootstrap,
-    /// 只抓指定的订阅，其余读缓存。用于"新增订阅"。
-    FetchOnly(Vec<String>),
     /// 抓取全部。仅由用户点击"刷新订阅"触发。
     FetchAll,
 }
@@ -750,9 +794,6 @@ impl SubFetchPolicy {
                         .collect()
                 }
             }
-            SubFetchPolicy::FetchOnly(urls) => {
-                subs.iter().filter(|u| urls.contains(u)).cloned().collect()
-            }
             SubFetchPolicy::FetchAll => subs.to_vec(),
         }
     }
@@ -762,8 +803,10 @@ impl SubFetchPolicy {
 pub struct GenOutcome {
     /// 订阅节点总数（含缓存命中的）。
     pub sub_nodes: usize,
-    /// 至少有一个订阅处于失效状态。用于展示，不作为错误。
-    pub any_expired: bool,
+    /// 本轮抓取后，订阅节点名称和 outbound 序列是否变化。
+    pub nodes_changed: bool,
+    /// 本轮联网抓取的结构化失败。
+    pub failures: Vec<SubscriptionFailure>,
 }
 
 impl GenOutcome {
@@ -775,52 +818,142 @@ impl GenOutcome {
 fn gen_outcome_from_store(config: &Config, store: &SubNodeStore) -> GenOutcome {
     GenOutcome {
         sub_nodes: config.subs.iter().map(|url| store.node_count(url)).sum(),
-        any_expired: config
-            .subs
-            .iter()
-            .any(|url| store.subs.get(url).is_some_and(|entry| entry.stale)),
+        nodes_changed: false,
+        failures: Vec::new(),
     }
 }
 
-async fn fetch_subscriptions(
+#[derive(Clone, Debug)]
+pub(crate) struct SubscriptionFailure {
+    pub url: String,
+    pub failure: crate::models::SubFailure,
+}
+
+fn diagnosis_ended_failure(failure: crate::models::SubFailure) -> SubFetchFailure {
+    SubFetchFailure {
+        failure,
+        diagnostic: "proxy network diagnosis ended the subscription request".to_string(),
+        network_unreachable: false,
+    }
+}
+
+async fn finish_subscription_fetch(
+    result: Result<crate::services::subscription::FetchResult, SubFetchFailure>,
+    diagnoser: &crate::services::subscription_diagnostics::RefreshDiagnoser,
+) -> Result<crate::services::subscription::FetchResult, SubFetchFailure> {
+    match result {
+        Ok(result) => Ok(result),
+        Err(failure) => Err(diagnoser.apply_to(failure).await),
+    }
+}
+
+async fn fetch_remote_subscription(
+    sub: &str,
+    client: &reqwest::Client,
+    diagnoser: Arc<crate::services::subscription_diagnostics::RefreshDiagnoser>,
+) -> Result<crate::services::subscription::FetchResult, SubFetchFailure> {
+    let fetch_timeout = diagnoser.timings().fetch_timeout;
+    let fetch = async move {
+        match tokio::time::timeout(
+            fetch_timeout,
+            crate::services::subscription::fetch_sub_structured(sub, client),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(SubFetchFailure::new(
+                crate::models::SubFailureKind::Timeout,
+                "subscription request timed out",
+            )),
+        }
+    };
+    tokio::pin!(fetch);
+
+    if !diagnoser.through_proxy() {
+        let result = fetch.await;
+        return finish_subscription_fetch(result, &diagnoser).await;
+    }
+
+    let early_check = {
+        let diagnoser = diagnoser.clone();
+        async move {
+            tokio::time::sleep(diagnoser.timings().early_proxy_check).await;
+            diagnoser.early_failure().await
+        }
+    };
+    tokio::pin!(early_check);
+    let mut early_pending = true;
+    let mut decisive = diagnoser.decisive_receiver();
+
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut fetch => return finish_subscription_fetch(result, &diagnoser).await,
+            failure = &mut early_check, if early_pending => {
+                early_pending = false;
+                if let Some(failure) = failure {
+                    return Err(diagnosis_ended_failure(failure));
+                }
+            }
+            changed = decisive.changed() => {
+                if changed.is_err() {
+                    continue;
+                }
+                if *decisive.borrow() {
+                    tokio::select! {
+                        biased;
+                        result = &mut fetch => return finish_subscription_fetch(result, &diagnoser).await,
+                        failure = diagnoser.early_failure() => {
+                            if let Some(failure) = failure {
+                                return Err(diagnosis_ended_failure(failure));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn fetch_subscriptions_with_diagnoser(
     urls: &[String],
     store: &SubNodeStore,
     state: &Arc<AppState>,
+    diagnoser: Arc<crate::services::subscription_diagnostics::RefreshDiagnoser>,
 ) -> Vec<(
     String,
-    Result<crate::services::subscription::FetchResult, String>,
+    Result<crate::services::subscription::FetchResult, SubFetchFailure>,
 )> {
     let sub_futures: Vec<_> = urls
         .iter()
         .map(|sub| {
             let sub = sub.clone();
-            let client = state.http_client.clone();
+            let client = state.external_client.clone();
             let local = is_local_subscription(&sub);
             let local_content = store
                 .subs
                 .get(&sub)
                 .and_then(|entry| entry.content.clone());
+            let diagnoser = diagnoser.clone();
             async move {
                 let result = if local {
-                    info!(source = %sub, "Parsing local subscription content");
-                    local_content
-                        .as_deref()
-                        .ok_or_else(|| AppError::message("Local subscription content is missing"))
-                        .and_then(|content| parse_subscription_text(&sub, content))
-                } else {
-                    info!(url = %sub, "Fetching subscription");
-                    match tokio::time::timeout(
-                        Duration::from_secs(30),
-                        fetch_sub(&sub, &client),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => {
-                            warn!(url = %sub, timeout_secs = 30, "Subscription fetch timed out, keeping cached nodes");
-                            return (sub, Err("Request timeout".to_string()));
-                        }
+                    info!("Parsing local subscription content");
+                    match local_content.as_deref() {
+                        None => Err(SubFetchFailure::new(
+                            crate::models::SubFailureKind::Local,
+                            "local subscription content is missing",
+                        )),
+                        Some(content) => parse_subscription_text(&sub, content).map_err(|error| {
+                            SubFetchFailure::new(
+                                crate::models::SubFailureKind::Local,
+                                error.to_string(),
+                            )
+                        }),
                     }
+                } else {
+                    let target = crate::services::subscription::subscription_log_target(&sub);
+                    info!(target = %target, "Fetching subscription");
+                    fetch_remote_subscription(&sub, &client, diagnoser).await
                 };
 
                 match result {
@@ -828,10 +961,11 @@ async fn fetch_subscriptions(
                         let valid_count = fetch_result.node_names.len();
                         let total_count = fetch_result.total_count;
                         let error_count = fetch_result.parse_errors.len();
+                        let target = crate::services::subscription::subscription_log_target(&sub);
 
                         if error_count > 0 {
                             warn!(
-                                url = %sub,
+                                target = %target,
                                 valid = valid_count,
                                 total = total_count,
                                 errors = error_count,
@@ -839,7 +973,7 @@ async fn fetch_subscriptions(
                             );
                         } else {
                             info!(
-                                url = %sub,
+                                target = %target,
                                 nodes = valid_count,
                                 "Subscription fetched successfully"
                             );
@@ -847,9 +981,10 @@ async fn fetch_subscriptions(
 
                         (sub.clone(), Ok(fetch_result))
                     }
-                    Err(e) => {
-                        warn!(url = %sub, error = %e, "Subscription fetch failed, keeping cached nodes");
-                        (sub.clone(), Err(e.to_string()))
+                    Err(error) => {
+                        let target = crate::services::subscription::subscription_log_target(&sub);
+                        warn!(target = %target, error = %error.diagnostic, "Subscription fetch failed, keeping cached nodes");
+                        (sub.clone(), Err(error))
                     }
                 }
             }
@@ -863,6 +998,24 @@ async fn fetch_subscriptions(
         .await
 }
 
+#[cfg(test)]
+async fn fetch_subscriptions(
+    urls: &[String],
+    store: &SubNodeStore,
+    state: &Arc<AppState>,
+) -> Vec<(
+    String,
+    Result<crate::services::subscription::FetchResult, SubFetchFailure>,
+)> {
+    let timings = crate::services::subscription_diagnostics::RefreshDiagnosisTimings::default();
+    let diagnoser = crate::services::subscription_diagnostics::RefreshDiagnoser::new(
+        false,
+        state.http_client.clone(),
+        timings,
+    );
+    fetch_subscriptions_with_diagnoser(urls, store, state, diagnoser).await
+}
+
 pub(crate) struct FetchedSubscriptionNodes {
     pub nodes: Vec<StoredNode>,
     pub fetched_at: String,
@@ -873,15 +1026,26 @@ pub(crate) struct FetchedSubscriptionNodes {
 pub(crate) async fn fetch_subscription_nodes(
     url: &str,
     state: &Arc<AppState>,
-) -> AppResult<FetchedSubscriptionNodes> {
+) -> Result<FetchedSubscriptionNodes, SubFetchFailure> {
     let empty_store = SubNodeStore::default();
-    let mut results = fetch_subscriptions(&[url.to_string()], &empty_store, state).await;
-    let (_, result) = results
-        .pop()
-        .ok_or_else(|| AppError::message("Subscription fetch returned no result"))?;
-    let fetch_result = result.map_err(AppError::message)?;
+    let config = state.config.read().await.clone();
+    let core_running = sing_box_is_running(state).await;
+    let diagnoser = refresh_diagnoser_for(&config, state, core_running);
+    let mut results =
+        fetch_subscriptions_with_diagnoser(&[url.to_string()], &empty_store, state, diagnoser)
+            .await;
+    let (_, result) = results.pop().ok_or_else(|| {
+        SubFetchFailure::new(
+            crate::models::SubFailureKind::Local,
+            "subscription fetch returned no result",
+        )
+    })?;
+    let fetch_result = result?;
     if fetch_result.node_names.is_empty() {
-        return Err(AppError::message(fetch_result.no_nodes_message()));
+        return Err(SubFetchFailure::new(
+            crate::models::SubFailureKind::NoNodes,
+            fetch_result.no_nodes_message(),
+        ));
     }
 
     let parse_warning = fetch_result.diagnostic_summary();
@@ -987,22 +1151,107 @@ pub async fn migrate_legacy_subscription_nodes(config: &Config) -> AppResult<boo
     let node_count = nodes.len();
     store.record_success(url, nodes, None);
     save_sub_nodes(&store).await?;
-    info!(url = %url, nodes = node_count, "Imported subscription nodes from legacy config cache");
+    info!(target = %crate::services::subscription::subscription_log_target(url), nodes = node_count, "Imported subscription nodes from legacy config cache");
     Ok(true)
 }
 
-pub async fn gen_config(
+pub(crate) struct PreparedSubscriptions {
+    pub store_before: SubNodeStore,
+    pub store: SubNodeStore,
+    pub node_list_is_complete: bool,
+    pub outcome: GenOutcome,
+}
+
+fn stored_node_sequence(store: &SubNodeStore, urls: &[String]) -> Vec<(String, serde_json::Value)> {
+    let (names, outbounds) = store.nodes_in_order(urls);
+    names.into_iter().zip(outbounds).collect()
+}
+
+pub(crate) fn subscription_nodes_changed(
+    before: &SubNodeStore,
+    after: &SubNodeStore,
+    urls: &[String],
+) -> bool {
+    stored_node_sequence(before, urls) != stored_node_sequence(after, urls)
+}
+
+fn placeholder_server(server: &str) -> bool {
+    let server = server
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if server == "localhost" {
+        return true;
+    }
+    server
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+fn outbound_uses_placeholder_server(outbound: &serde_json::Value) -> bool {
+    outbound
+        .get("server")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(placeholder_server)
+}
+
+pub(crate) fn answer_is_only_notice_nodes(
+    nodes: &[StoredNode],
+    stored: Option<&crate::services::sub_nodes::StoredSub>,
+) -> bool {
+    !nodes.is_empty()
+        && nodes
+            .iter()
+            .all(|node| outbound_uses_placeholder_server(&node.outbound))
+        && stored.is_some_and(|entry| {
+            entry
+                .nodes
+                .iter()
+                .any(|node| !outbound_uses_placeholder_server(&node.outbound))
+        })
+}
+
+fn record_fetch_failure(
+    store: &mut SubNodeStore,
+    failures: &mut Vec<SubscriptionFailure>,
+    url: &str,
+    failure: crate::models::SubFailure,
+    diagnostic: String,
+) {
+    store.record_failure_reason(url, diagnostic.clone(), Some(failure.clone()));
+    failures.push(SubscriptionFailure {
+        url: url.to_string(),
+        failure,
+    });
+}
+
+pub(crate) fn subscription_requests_use_proxy(config: &Config, core_running: bool) -> bool {
+    core_running
+        && (config.mode == ProxyMode::Global
+            || (config.mode == ProxyMode::Process
+                && config.tun_process.mode == ProcessListMode::Blacklist))
+}
+
+fn refresh_diagnoser_for(
+    config: &Config,
+    state: &Arc<AppState>,
+    core_running: bool,
+) -> Arc<crate::services::subscription_diagnostics::RefreshDiagnoser> {
+    crate::services::subscription_diagnostics::RefreshDiagnoser::new(
+        subscription_requests_use_proxy(config, core_running),
+        state.http_client.clone(),
+        crate::services::subscription_diagnostics::RefreshDiagnosisTimings::default(),
+    )
+}
+
+pub(crate) async fn prepare_subscription_store_with_diagnoser(
     config: &Config,
     state: &Arc<AppState>,
     policy: SubFetchPolicy,
-) -> AppResult<GenOutcome> {
-    let epoch = state
-        .runtime_epoch
-        .load(std::sync::atomic::Ordering::SeqCst);
-    let routing_plan =
-        super::routing::cancellable(state, epoch, super::routing::resolve(config)).await?;
-    let (my_outbounds, my_names) = collect_manual_outbounds(config);
-
+    diagnoser: Arc<crate::services::subscription_diagnostics::RefreshDiagnoser>,
+    epoch: u64,
+) -> AppResult<PreparedSubscriptions> {
     migrate_legacy_subscription_nodes(config).await?;
     let mut store = load_sub_nodes().await;
     let store_before = store.clone();
@@ -1026,36 +1275,54 @@ pub async fn gen_config(
     // 会在分配时明确报错），误判成完整则会把用户已经分发出去的端口收走。
     let mut node_list_is_complete = true;
     let mut fetch_errors: std::collections::HashMap<String, Option<String>> = Default::default();
+    let mut failures = Vec::new();
 
     let results = super::routing::cancellable(state, epoch, async {
-        Ok(fetch_subscriptions(&to_fetch, &store, state).await)
+        Ok(fetch_subscriptions_with_diagnoser(&to_fetch, &store, state, diagnoser).await)
     })
     .await?;
     for (url, result) in results {
         match result {
             Ok(fetch_result) => {
-                let count = fetch_result.node_names.len();
-                if count == 0 {
-                    // 抓到了但一个节点都没有：多半是限额/过期返回的错误页。
-                    // 当成失败处理，保留缓存里的节点。
-                    node_list_is_complete = false;
-                    store.record_failure(&url, fetch_result.no_nodes_message());
-                    fetch_errors.insert(url, None);
-                    continue;
-                }
-
-                if fetch_result.has_skipped_nodes() {
-                    node_list_is_complete = false;
-                }
-                fetch_errors.insert(url.clone(), fetch_result.diagnostic_summary());
-
                 let details = fetch_result.details();
-                let nodes = fetch_result
+                let parse_warning = fetch_result.diagnostic_summary();
+                let no_nodes_diagnostic = fetch_result.no_nodes_message();
+                let has_skipped_nodes = fetch_result.has_skipped_nodes();
+                let nodes: Vec<StoredNode> = fetch_result
                     .node_names
                     .into_iter()
                     .zip(fetch_result.outbounds)
                     .map(|(name, outbound)| StoredNode { name, outbound })
                     .collect();
+                let count = nodes.len();
+                let notice_only = !is_local_subscription(&url)
+                    && answer_is_only_notice_nodes(&nodes, store.subs.get(&url));
+                if count == 0 || notice_only {
+                    // 抓到了但一个可用节点都没有：多半是限额/过期返回的错误页或假节点。
+                    // 当成失败处理，保留缓存里的节点。
+                    node_list_is_complete = false;
+                    let diagnostic = if notice_only {
+                        "subscription answer contains only loopback or unspecified servers"
+                            .to_string()
+                    } else {
+                        no_nodes_diagnostic
+                    };
+                    record_fetch_failure(
+                        &mut store,
+                        &mut failures,
+                        &url,
+                        crate::models::SubFailure::new(crate::models::SubFailureKind::NoNodes),
+                        diagnostic,
+                    );
+                    fetch_errors.insert(url, None);
+                    continue;
+                }
+
+                if has_skipped_nodes {
+                    node_list_is_complete = false;
+                }
+                fetch_errors.insert(url.clone(), parse_warning);
+
                 store.record_success(&url, nodes, Some(now_rfc3339()));
                 store
                     .subs
@@ -1068,10 +1335,16 @@ pub async fn gen_config(
                     .expect("successful subscription")
                     .parse_warning = fetch_errors.get(&url).cloned().flatten();
             }
-            Err(e) => {
+            Err(error) => {
                 // 关键：不动已有节点。链接失效不该让用户失去已经拿到的节点。
                 node_list_is_complete = false;
-                store.record_failure(&url, e);
+                record_fetch_failure(
+                    &mut store,
+                    &mut failures,
+                    &url,
+                    error.failure,
+                    error.diagnostic,
+                );
                 fetch_errors.insert(url, None);
             }
         }
@@ -1102,13 +1375,41 @@ pub async fn gen_config(
         }
     }
 
-    let outcome = gen_outcome_from_store(config, &store);
+    let nodes_changed = subscription_nodes_changed(&store_before, &store, &config.subs);
+    let mut outcome = gen_outcome_from_store(config, &store);
+    outcome.nodes_changed = nodes_changed;
+    outcome.failures = failures;
+
+    Ok(PreparedSubscriptions {
+        store_before,
+        store,
+        node_list_is_complete,
+        outcome,
+    })
+}
+
+async fn write_generated_config(
+    config: &Config,
+    state: &Arc<AppState>,
+    routing_plan: &super::routing::RoutingPlan,
+    prepared: PreparedSubscriptions,
+    epoch: u64,
+) -> AppResult<GenOutcome> {
+    let (my_outbounds, my_names) = collect_manual_outbounds(config);
+    let PreparedSubscriptions {
+        store_before,
+        store,
+        node_list_is_complete,
+        outcome,
+    } = prepared;
+
     let subscription_group_sizes = config
         .subs
         .iter()
         .map(|url| (url.clone(), store.node_count(url)))
         .collect();
     let (final_node_names, final_outbounds) = store.nodes_in_order(&config.subs);
+    let final_nodes = final_node_names.into_iter().zip(final_outbounds).collect();
 
     let mut share_map = if config.mode == ProxyMode::Pool {
         load_share_port_map().await
@@ -1121,17 +1422,16 @@ pub async fn gen_config(
         config,
         my_names,
         my_outbounds,
-        final_node_names,
-        final_outbounds,
+        final_nodes,
         subscription_group_sizes,
         &mut share_map,
         node_list_is_complete,
     )?;
 
-    super::routing::apply(&mut sing_box_config, &routing_plan)?;
+    super::routing::apply(&mut sing_box_config, routing_plan)?;
     super::proxy::pin_saved_selection(&mut sing_box_config).await;
     super::routing::check_current(state, epoch)?;
-    super::routing::write_config(&sing_box_config, &routing_plan, epoch).await?;
+    super::routing::write_config(&sing_box_config, routing_plan, epoch).await?;
 
     if config.mode == ProxyMode::Pool && share_map != share_map_before {
         save_share_port_map(&share_map).await?;
@@ -1141,6 +1441,268 @@ pub async fn gen_config(
     }
 
     Ok(outcome)
+}
+
+async fn restart_generated_runtime(
+    config: &Config,
+    state: &Arc<AppState>,
+    epoch: u64,
+) -> AppResult<()> {
+    super::routing::cancellable(state, epoch, validate_sing_box_config())
+        .await
+        .map_err(|e| AppError::context("Config validation failed, not restarting", e))?;
+
+    let (_, plan, _) = super::routing::read_plan().await?;
+    super::routing::cancellable(state, epoch, super::firewall::Fw3Rules::preflight(&plan))
+        .await
+        .map_err(|e| AppError::context("Firewall preparation failed, not restarting", e))?;
+
+    super::routing::cancellable(state, epoch, super::openwrt_dns::preflight(config)).await?;
+
+    stop_sing_internal(state).await?;
+
+    start_sing_internal(state)
+        .await
+        .map_err(|e| AppError::context("Failed to restart sing-box", e))?;
+    info!("sing-box restarted successfully");
+    Ok(())
+}
+
+async fn gen_config_with_epoch(
+    config: &Config,
+    state: &Arc<AppState>,
+    policy: SubFetchPolicy,
+    epoch: u64,
+) -> AppResult<GenOutcome> {
+    let routing_plan =
+        super::routing::cancellable(state, epoch, super::routing::resolve(config)).await?;
+    let diagnoser = refresh_diagnoser_for(config, state, sing_box_is_running(state).await);
+    let prepared =
+        prepare_subscription_store_with_diagnoser(config, state, policy, diagnoser, epoch).await?;
+    write_generated_config(config, state, &routing_plan, prepared, epoch).await
+}
+
+pub async fn gen_config(
+    config: &Config,
+    state: &Arc<AppState>,
+    policy: SubFetchPolicy,
+) -> AppResult<GenOutcome> {
+    let epoch = state
+        .runtime_epoch
+        .load(std::sync::atomic::Ordering::SeqCst);
+    gen_config_with_epoch(config, state, policy, epoch).await
+}
+
+/// 持久化一次不改变节点内容的订阅变更。调用方必须先确认节点序列相同；
+/// 这里故意不生成、校验、停止或启动核心。
+pub(crate) async fn persist_subscription_change_without_runtime(
+    state: &Arc<AppState>,
+    new_config: &Config,
+    store: &SubNodeStore,
+) -> AppResult<()> {
+    let previous_store = load_sub_nodes().await;
+    if previous_store != *store {
+        save_sub_nodes(store).await?;
+    }
+    if let Err(save_error) = save_config_to(&state.config_path, new_config).await {
+        let rollback_error = restore_subscription_nodes(&previous_store)
+            .await
+            .err()
+            .map(|error| format!("subscription cache rollback failed: {error}"));
+        return Err(match rollback_error {
+            None => AppError::context("Failed to persist subscription change", save_error),
+            Some(rollback_error) => AppError::message(format!(
+                "Failed to persist subscription change: {}. {}",
+                save_error, rollback_error
+            )),
+        });
+    }
+    *state.config.write().await = new_config.clone();
+    let outcome = gen_outcome_from_store(new_config, store);
+    update_config_warning(new_config, state, &outcome).await;
+    Ok(())
+}
+
+pub(crate) struct SubscriptionRefreshOutcome {
+    pub outcome: GenOutcome,
+    pub core_restarted: bool,
+    pub selection_lost: Option<crate::models::SelectionLost>,
+}
+
+pub(crate) async fn sing_box_pid(state: &Arc<AppState>) -> Option<u32> {
+    state
+        .sing_process
+        .lock()
+        .await
+        .as_ref()
+        .map(|process| process.pid)
+}
+
+fn normalized_selector_names(config: &Config, store: &SubNodeStore) -> Vec<String> {
+    let (manual_outbounds, manual_names) = collect_manual_outbounds(config);
+    let (subscription_names, subscription_outbounds) = store.nodes_in_order(&config.subs);
+    let (names, _) = normalize_outbound_tags(
+        manual_names.into_iter().chain(subscription_names).collect(),
+        manual_outbounds
+            .into_iter()
+            .chain(subscription_outbounds)
+            .collect(),
+    );
+    names
+}
+
+async fn selection_lost_after_refresh(
+    config: &Config,
+    before: &SubNodeStore,
+    after: &SubNodeStore,
+) -> Option<crate::models::SelectionLost> {
+    let selected = load_last_proxy()
+        .await
+        .filter(|proxy| proxy.group == "proxy")?;
+    let before_names = normalized_selector_names(config, before);
+    let after_names = normalized_selector_names(config, after);
+    if !before_names.iter().any(|name| name == &selected.name)
+        || after_names.iter().any(|name| name == &selected.name)
+    {
+        return None;
+    }
+    Some(crate::models::SelectionLost {
+        previous: selected.name,
+        current: after_names.first().cloned()?,
+    })
+}
+
+async fn finish_refresh_with_generated_config(
+    config: &Config,
+    state: &Arc<AppState>,
+    was_running: bool,
+    prepared: PreparedSubscriptions,
+    epoch: u64,
+) -> AppResult<GenOutcome> {
+    let routing_plan =
+        super::routing::cancellable(state, epoch, super::routing::resolve(config)).await?;
+    let outcome = write_generated_config(config, state, &routing_plan, prepared, epoch).await?;
+    if was_running {
+        restart_generated_runtime(config, state, epoch).await?;
+    } else {
+        validate_sing_box_config()
+            .await
+            .map_err(|e| AppError::context("Config validation failed", e))?;
+    }
+    Ok(outcome)
+}
+
+fn refresh_core_undisturbed(
+    was_running: bool,
+    core_running_now: bool,
+    initial_pid: Option<u32>,
+    current_pid: Option<u32>,
+) -> bool {
+    !was_running || (core_running_now && initial_pid == current_pid)
+}
+
+fn refresh_can_leave_runtime_untouched(nodes_changed: bool, core_undisturbed: bool) -> bool {
+    !nodes_changed && core_undisturbed
+}
+
+/// 刷新订阅。节点没有变化时只保存缓存和状态，正在运行的核心不被打断。
+pub(crate) async fn refresh_subscriptions_runtime(
+    config: &Config,
+    state: &Arc<AppState>,
+    was_running: bool,
+    epoch: u64,
+) -> AppResult<SubscriptionRefreshOutcome> {
+    let initial_pid = if was_running {
+        sing_box_pid(state).await
+    } else {
+        None
+    };
+    let diagnoser = refresh_diagnoser_for(config, state, sing_box_is_running(state).await);
+    let prepared = prepare_subscription_store_with_diagnoser(
+        config,
+        state,
+        SubFetchPolicy::FetchAll,
+        diagnoser,
+        epoch,
+    )
+    .await?;
+    let selection_lost =
+        selection_lost_after_refresh(config, &prepared.store_before, &prepared.store).await;
+    let current_pid = if was_running {
+        sing_box_pid(state).await
+    } else {
+        None
+    };
+    let core_undisturbed = refresh_core_undisturbed(
+        was_running,
+        sing_box_is_running(state).await,
+        initial_pid,
+        current_pid,
+    );
+
+    if refresh_can_leave_runtime_untouched(prepared.outcome.nodes_changed, core_undisturbed) {
+        if prepared.store != prepared.store_before {
+            save_sub_nodes(&prepared.store).await?;
+        }
+        update_config_warning_without_cache(config, state, &prepared.outcome).await;
+        return Ok(SubscriptionRefreshOutcome {
+            outcome: prepared.outcome,
+            core_restarted: false,
+            selection_lost: None,
+        });
+    }
+
+    let previous_store = prepared.store_before.clone();
+    let result =
+        finish_refresh_with_generated_config(config, state, was_running, prepared, epoch).await;
+    match result {
+        Ok(outcome) => {
+            if was_running {
+                finalize_started_config(config, state, &outcome).await;
+            } else {
+                update_config_warning(config, state, &outcome).await;
+            }
+            Ok(SubscriptionRefreshOutcome {
+                outcome,
+                core_restarted: was_running,
+                selection_lost,
+            })
+        }
+        Err(apply_error) => {
+            if discard_superseded_activation(state, epoch).await {
+                return Err(AppError::context(
+                    "Configuration activation superseded",
+                    apply_error,
+                ));
+            }
+            let store_error = restore_subscription_nodes(&previous_store)
+                .await
+                .err()
+                .map(|error| format!("subscription cache rollback failed: {error}"));
+            let runtime_error = if was_running {
+                restore_previous_running_config(config, state).await.err()
+            } else {
+                restore_previous_stopped_config(config, state).await.err()
+            }
+            .map(|error| format!("runtime rollback failed: {error}"));
+            let rollback = [store_error, runtime_error]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            if rollback.is_empty() {
+                Err(AppError::context(
+                    "Failed to refresh subscriptions; restored previous runtime config",
+                    apply_error,
+                ))
+            } else {
+                Err(AppError::message(format!(
+                    "Failed to refresh subscriptions: {}. {}",
+                    apply_error,
+                    rollback.join("; ")
+                )))
+            }
+        }
+    }
 }
 
 fn now_rfc3339() -> String {
@@ -1286,15 +1848,14 @@ fn build_sing_box_config(
     config: &Config,
     my_names: Vec<String>,
     my_outbounds: Vec<serde_json::Value>,
-    final_node_names: Vec<String>,
-    final_outbounds: Vec<serde_json::Value>,
+    final_nodes: Vec<(String, serde_json::Value)>,
     subscription_group_sizes: Vec<(String, usize)>,
     share_map: &mut SharePortMap,
     prune_share_ports: bool,
 ) -> AppResult<serde_json::Value> {
     let manual_node_count = my_outbounds.len();
-    let subscription_node_count = final_outbounds.len();
-    let total_nodes = my_outbounds.len() + final_outbounds.len();
+    let subscription_node_count = final_nodes.len();
+    let total_nodes = my_outbounds.len() + final_nodes.len();
     if total_nodes == 0 {
         return Err(AppError::message(
             "No nodes available: all subscriptions failed and no manual nodes configured",
@@ -1319,6 +1880,7 @@ fn build_sing_box_config(
         ));
     }
 
+    let (final_node_names, final_outbounds): (Vec<_>, Vec<_>) = final_nodes.into_iter().unzip();
     let (node_names, outbounds) = normalize_outbound_tags(
         my_names.into_iter().chain(final_node_names).collect(),
         my_outbounds.into_iter().chain(final_outbounds).collect(),
@@ -1782,7 +2344,17 @@ mod tests {
     use crate::services::share_ports::SharePortMap;
     use crate::services::sub_nodes::{SubNodeStore, LOCAL_SUBSCRIPTION_PREFIX};
     use crate::test_support::app_state;
+    use axum::{
+        extract::{Path, State},
+        http::StatusCode,
+        response::Json,
+        routing::get,
+        Router,
+    };
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::watch;
 
     #[test]
     fn cache_fingerprint_migrates_legacy_routing_and_includes_lan_scope() {
@@ -1896,19 +2468,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fetch_only_targets_the_named_subscription() {
-        let store = SubNodeStore::default();
-        let subs = vec!["a".to_string(), "b".to_string()];
-
-        let picked = SubFetchPolicy::FetchOnly(vec!["b".to_string()]).urls_to_fetch(&store, &subs);
-        assert_eq!(picked, vec!["b".to_string()], "新增订阅只抓新增的那一个");
-
-        // 不在配置里的 URL 不会被抓。
-        let bogus = SubFetchPolicy::FetchOnly(vec!["zzz".to_string()]).urls_to_fetch(&store, &subs);
-        assert!(bogus.is_empty());
-    }
-
     #[tokio::test]
     async fn local_subscription_fetch_parses_stored_content_without_network() {
         let source = format!("{}test", LOCAL_SUBSCRIPTION_PREFIX);
@@ -1930,7 +2489,7 @@ mod tests {
         );
         let state = app_state(Config::default());
 
-        let mut results = fetch_subscriptions(&[source.clone()], &store, &state).await;
+        let mut results = fetch_subscriptions(std::slice::from_ref(&source), &store, &state).await;
         let (result_source, result) = results.pop().unwrap();
         let result = result.unwrap();
 
@@ -2096,8 +2655,7 @@ mod tests {
             config,
             my_names,
             my_outbounds,
-            final_node_names,
-            final_outbounds,
+            final_node_names.into_iter().zip(final_outbounds).collect(),
             subscription_group_sizes,
             &mut share_map,
             true,
@@ -3147,7 +3705,6 @@ mod tests {
             ],
             vec![],
             vec![],
-            vec![],
             &mut share_map,
             true,
         )
@@ -3225,20 +3782,25 @@ mod tests {
             &config,
             vec!["duplicate".to_string()],
             vec![manual_outbound()],
-            vec!["duplicate".to_string(), "subscription-b".to_string()],
             vec![
-                json!({
-                    "type": "socks",
-                    "tag": "duplicate",
-                    "server": "a.example.com",
-                    "server_port": 1080
-                }),
-                json!({
-                    "type": "socks",
-                    "tag": "subscription-b",
-                    "server": "b.example.com",
-                    "server_port": 1080
-                }),
+                (
+                    "duplicate".to_string(),
+                    json!({
+                        "type": "socks",
+                        "tag": "duplicate",
+                        "server": "a.example.com",
+                        "server_port": 1080
+                    }),
+                ),
+                (
+                    "subscription-b".to_string(),
+                    json!({
+                        "type": "socks",
+                        "tag": "subscription-b",
+                        "server": "b.example.com",
+                        "server_port": 1080
+                    }),
+                ),
             ],
             vec![
                 ("subscription-a".to_string(), 1),
@@ -3306,7 +3868,6 @@ mod tests {
             outbounds.clone(),
             vec![],
             vec![],
-            vec![],
             &mut share_map,
             true,
         )
@@ -3320,7 +3881,6 @@ mod tests {
             outbounds.clone(),
             vec![],
             vec![],
-            vec![],
             &mut share_map,
             true,
         )
@@ -3332,12 +3892,720 @@ mod tests {
             outbounds,
             vec![],
             vec![],
-            vec![],
             &mut share_map,
             true,
         )
         .unwrap();
 
         assert_eq!(share_map.ports, assigned);
+    }
+
+    #[test]
+    fn subscription_node_comparison_uses_names_outbounds_and_order() {
+        let mut before = SubNodeStore::default();
+        let outbound = json!({"type":"ss","tag":"node-a","server":"example.com","server_port":1});
+        before.record_success(
+            "a",
+            vec![super::StoredNode {
+                name: "node-a".into(),
+                outbound: outbound.clone(),
+            }],
+            None,
+        );
+        let mut same = before.clone();
+        assert!(!super::subscription_nodes_changed(
+            &before,
+            &same,
+            &["a".into()]
+        ));
+
+        same.record_success(
+            "a",
+            vec![super::StoredNode {
+                name: "node-a".into(),
+                outbound: json!({"type":"ss","tag":"node-a","server":"other.example.com","server_port":1}),
+            }],
+            None,
+        );
+        assert!(super::subscription_nodes_changed(
+            &before,
+            &same,
+            &["a".into()]
+        ));
+    }
+
+    #[test]
+    fn notice_only_answer_is_rejected_only_when_real_nodes_are_stored() {
+        let notice = vec![super::StoredNode {
+            name: "套餐已到期".into(),
+            outbound: json!({"server":"127.0.0.1"}),
+        }];
+        let real = super::StoredNode {
+            name: "real".into(),
+            outbound: json!({"server":"example.com"}),
+        };
+        let mut stored = super::SubNodeStore::default();
+        assert!(!super::answer_is_only_notice_nodes(&notice, None));
+        stored.record_success("a", vec![real], None);
+        assert!(super::answer_is_only_notice_nodes(
+            &notice,
+            stored.subs.get("a")
+        ));
+    }
+
+    #[derive(Clone, Copy)]
+    enum ControlledCheckOutcome {
+        Alive,
+        Dead,
+        NoNetwork,
+    }
+
+    impl ControlledCheckOutcome {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Alive => "alive",
+                Self::Dead => "dead",
+                Self::NoNetwork => "no network",
+            }
+        }
+
+        fn probes(self) -> (bool, bool) {
+            match self {
+                Self::Alive => (true, true),
+                Self::Dead => (false, true),
+                Self::NoNetwork => (false, false),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct ControlledClashState {
+        node_alive: bool,
+        direct_alive: bool,
+        probe_started: watch::Sender<bool>,
+        probe_release: watch::Receiver<bool>,
+        selector_requests: Arc<AtomicUsize>,
+    }
+
+    struct ControlledClash {
+        base: String,
+        probe_started: watch::Receiver<bool>,
+        probe_release: watch::Sender<bool>,
+        selector_requests: Arc<AtomicUsize>,
+    }
+
+    async fn controlled_selector(
+        State(control): State<ControlledClashState>,
+    ) -> Json<serde_json::Value> {
+        control.selector_requests.fetch_add(1, Ordering::SeqCst);
+        Json(json!({"now":"node-a","all":["node-a"]}))
+    }
+
+    fn probe_answer(alive: bool) -> (StatusCode, Json<serde_json::Value>) {
+        if alive {
+            (StatusCode::OK, Json(json!({"delay":43})))
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"message":"Timeout"})),
+            )
+        }
+    }
+
+    async fn controlled_delay(
+        State(control): State<ControlledClashState>,
+        Path(tag): Path<String>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        if tag == "direct" {
+            return probe_answer(control.direct_alive);
+        }
+        control.probe_started.send_replace(true);
+        let mut release = control.probe_release.clone();
+        let _ = release.changed().await;
+        probe_answer(control.node_alive)
+    }
+
+    async fn controlled_clash(outcome: ControlledCheckOutcome) -> ControlledClash {
+        let (node_alive, direct_alive) = outcome.probes();
+        let (probe_started_tx, probe_started) = watch::channel(false);
+        let (probe_release, probe_release_rx) = watch::channel(false);
+        let selector_requests = Arc::new(AtomicUsize::new(0));
+        let control = ControlledClashState {
+            node_alive,
+            direct_alive,
+            probe_started: probe_started_tx,
+            probe_release: probe_release_rx,
+            selector_requests: selector_requests.clone(),
+        };
+        let clash = Router::new()
+            .route("/proxies/proxy", get(controlled_selector))
+            .route("/proxies/{tag}/delay", get(controlled_delay))
+            .with_state(control);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, clash).await.unwrap();
+        });
+        ControlledClash {
+            base: format!("http://{address}"),
+            probe_started,
+            probe_release,
+            selector_requests,
+        }
+    }
+
+    fn controlled_diagnoser(
+        base: String,
+        early_proxy_check: std::time::Duration,
+    ) -> Arc<crate::services::subscription_diagnostics::RefreshDiagnoser> {
+        let timings = crate::services::subscription_diagnostics::RefreshDiagnosisTimings {
+            fetch_timeout: std::time::Duration::from_secs(5),
+            early_proxy_check,
+            probe_timeout: std::time::Duration::from_millis(500),
+            controller_timeout: std::time::Duration::from_secs(1),
+            direct_tcp_timeout: std::time::Duration::from_millis(200),
+        };
+        crate::services::subscription_diagnostics::RefreshDiagnoser::with_base(
+            true,
+            reqwest::Client::new(),
+            base,
+            timings,
+            Arc::new(|| Box::pin(std::future::ready(true))),
+        )
+    }
+
+    async fn close_on_signal_server() -> (
+        std::net::SocketAddr,
+        watch::Sender<bool>,
+        watch::Receiver<bool>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (close_tx, close_rx) = watch::channel(false);
+        let (closed_tx, closed_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut close = close_rx;
+            if close.changed().await.is_ok() {
+                drop(socket);
+                closed_tx.send_replace(true);
+            }
+        });
+        (address, close_tx, closed_rx)
+    }
+
+    async fn hanging_server() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            drop(socket);
+        });
+        address
+    }
+
+    fn assert_controlled_failure(
+        result: Result<
+            crate::services::subscription::FetchResult,
+            crate::services::subscription::SubFetchFailure,
+        >,
+        outcome: ControlledCheckOutcome,
+    ) {
+        let failure = result.unwrap_err().failure;
+        match outcome {
+            ControlledCheckOutcome::Alive => {
+                assert_eq!(failure.kind, crate::models::SubFailureKind::Connect);
+                assert_eq!(failure.node.as_deref(), Some("node-a"));
+            }
+            ControlledCheckOutcome::Dead => {
+                assert_eq!(failure.kind, crate::models::SubFailureKind::NodeDead);
+                assert_eq!(failure.node.as_deref(), Some("node-a"));
+            }
+            ControlledCheckOutcome::NoNetwork => {
+                assert_eq!(failure.kind, crate::models::SubFailureKind::NoNetwork);
+                assert_eq!(failure.node, None);
+            }
+        }
+    }
+
+    async fn fetch_failure_before_early_check(outcome: ControlledCheckOutcome) {
+        let clash = controlled_clash(outcome).await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_address = listener.local_addr().unwrap();
+        drop(listener);
+        let diagnoser = controlled_diagnoser(clash.base.clone(), std::time::Duration::from_secs(1));
+        let url = format!("http://{refused_address}/sub");
+        let client = reqwest::Client::new();
+        let fetch = tokio::spawn(async move {
+            super::fetch_remote_subscription(&url, &client, diagnoser).await
+        });
+
+        let mut probe_started = clash.probe_started.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(2), probe_started.changed())
+            .await
+            .expect("diagnosis must start")
+            .unwrap();
+        clash.probe_release.send_replace(true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), fetch)
+            .await
+            .expect("fetch must finish")
+            .unwrap();
+        assert_controlled_failure(result, outcome);
+    }
+
+    async fn fetch_failure_during_early_check(outcome: ControlledCheckOutcome) {
+        let clash = controlled_clash(outcome).await;
+        let (address, close, mut closed) = close_on_signal_server().await;
+        let diagnoser = controlled_diagnoser(clash.base.clone(), std::time::Duration::ZERO);
+        let url = format!("http://{address}/sub");
+        let client = reqwest::Client::new();
+        let fetch = tokio::spawn(async move {
+            super::fetch_remote_subscription(&url, &client, diagnoser).await
+        });
+
+        let mut probe_started = clash.probe_started.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(2), probe_started.changed())
+            .await
+            .expect("diagnosis must start")
+            .unwrap();
+        close.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), closed.changed())
+            .await
+            .expect("subscription connection must close")
+            .unwrap();
+        clash.probe_release.send_replace(true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), fetch)
+            .await
+            .expect("fetch must finish")
+            .unwrap();
+        assert_controlled_failure(result, outcome);
+    }
+
+    #[tokio::test]
+    async fn fetch_error_before_early_check_completes_for_every_diagnosis_outcome() {
+        for outcome in [
+            ControlledCheckOutcome::Alive,
+            ControlledCheckOutcome::Dead,
+            ControlledCheckOutcome::NoNetwork,
+        ] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                fetch_failure_before_early_check(outcome),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{} diagnosis deadlocked", outcome.name()));
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_error_while_early_check_runs_completes_for_every_diagnosis_outcome() {
+        for outcome in [
+            ControlledCheckOutcome::Alive,
+            ControlledCheckOutcome::Dead,
+            ControlledCheckOutcome::NoNetwork,
+        ] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                fetch_failure_during_early_check(outcome),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{} diagnosis deadlocked", outcome.name()));
+        }
+    }
+
+    #[tokio::test]
+    async fn second_link_error_uses_the_diagnosis_started_by_the_first_link() {
+        let outcome = ControlledCheckOutcome::Dead;
+        let clash = controlled_clash(outcome).await;
+        let diagnoser = controlled_diagnoser(clash.base.clone(), std::time::Duration::ZERO);
+        let hanging_address = hanging_server().await;
+        let first_url = format!("http://{hanging_address}/sub");
+        let first_client = reqwest::Client::new();
+        let first = tokio::spawn({
+            let diagnoser = diagnoser.clone();
+            async move { super::fetch_remote_subscription(&first_url, &first_client, diagnoser).await }
+        });
+
+        let mut probe_started = clash.probe_started.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(2), probe_started.changed())
+            .await
+            .expect("first link must start the diagnosis")
+            .unwrap();
+
+        let (closing_address, close, mut closed) = close_on_signal_server().await;
+        let second_url = format!("http://{closing_address}/sub");
+        let second_client = reqwest::Client::new();
+        let second = tokio::spawn({
+            let diagnoser = diagnoser.clone();
+            async move { super::fetch_remote_subscription(&second_url, &second_client, diagnoser).await }
+        });
+        close.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), closed.changed())
+            .await
+            .expect("second subscription connection must close")
+            .unwrap();
+        clash.probe_release.send_replace(true);
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), first)
+            .await
+            .expect("first link must finish")
+            .unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), second)
+            .await
+            .expect("second link must finish")
+            .unwrap();
+        assert_controlled_failure(first, outcome);
+        assert_controlled_failure(second, outcome);
+        assert_eq!(clash.selector_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn early_proxy_diagnosis_ends_a_hanging_fetch_with_node_dead() {
+        use axum::{extract::Path, http::StatusCode, response::Json, routing::get, Router};
+        use std::future::Future;
+        use std::pin::Pin;
+
+        async fn selector() -> Json<serde_json::Value> {
+            Json(json!({"now":"node-a","all":["node-a"]}))
+        }
+
+        async fn delay(Path(tag): Path<String>) -> (StatusCode, Json<serde_json::Value>) {
+            if tag == "direct" {
+                (StatusCode::OK, Json(json!({"delay":43})))
+            } else {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"message":"Timeout"})),
+                )
+            }
+        }
+        let clash = Router::new()
+            .route("/proxies/proxy", get(selector))
+            .route("/proxies/{tag}/delay", get(delay));
+        let clash_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clash_addr = clash_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(clash_listener, clash).await.unwrap();
+        });
+
+        let sub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sub_addr = sub_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = sub_listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    drop(socket);
+                });
+            }
+        });
+
+        let timings = crate::services::subscription_diagnostics::RefreshDiagnosisTimings {
+            fetch_timeout: std::time::Duration::from_secs(10),
+            early_proxy_check: std::time::Duration::ZERO,
+            probe_timeout: std::time::Duration::from_millis(200),
+            controller_timeout: std::time::Duration::from_secs(1),
+            direct_tcp_timeout: std::time::Duration::from_millis(200),
+        };
+        let direct_check: crate::services::subscription_diagnostics::DirectCheck =
+            std::sync::Arc::new(|| {
+                Box::pin(async { true }) as Pin<Box<dyn Future<Output = bool> + Send>>
+            });
+        let diagnoser = crate::services::subscription_diagnostics::RefreshDiagnoser::with_base(
+            true,
+            reqwest::Client::new(),
+            format!("http://{clash_addr}"),
+            timings,
+            direct_check,
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::fetch_remote_subscription(
+                &format!("http://{sub_addr}/sub"),
+                &reqwest::Client::new(),
+                diagnoser,
+            ),
+        )
+        .await
+        .expect("early diagnosis must end the hanging fetch");
+        let failure = result.unwrap_err().failure;
+        assert_eq!(failure.kind, crate::models::SubFailureKind::NodeDead);
+        assert_eq!(failure.node.as_deref(), Some("node-a"));
+    }
+
+    #[tokio::test]
+    async fn fetch_error_before_early_check_does_not_deadlock_with_slow_probe() {
+        use axum::{extract::Path, http::StatusCode, response::Json, routing::get, Router};
+
+        async fn selector() -> Json<serde_json::Value> {
+            Json(json!({"now":"node-a","all":["node-a"]}))
+        }
+
+        async fn delay(Path(tag): Path<String>) -> (StatusCode, Json<serde_json::Value>) {
+            if tag != "direct" {
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"message":"Timeout"})),
+                );
+            }
+            (StatusCode::OK, Json(json!({"delay":43})))
+        }
+        let clash = Router::new()
+            .route("/proxies/proxy", get(selector))
+            .route("/proxies/{tag}/delay", get(delay));
+        let clash_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clash_addr = clash_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(clash_listener, clash).await.unwrap();
+        });
+
+        let sub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sub_addr = sub_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((socket, _)) = sub_listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drop(socket);
+        });
+
+        let timings = crate::services::subscription_diagnostics::RefreshDiagnosisTimings {
+            fetch_timeout: std::time::Duration::from_secs(5),
+            early_proxy_check: std::time::Duration::from_millis(300),
+            probe_timeout: std::time::Duration::from_millis(500),
+            controller_timeout: std::time::Duration::from_secs(1),
+            direct_tcp_timeout: std::time::Duration::from_millis(200),
+        };
+        let diagnoser = crate::services::subscription_diagnostics::RefreshDiagnoser::with_base(
+            true,
+            reqwest::Client::new(),
+            format!("http://{clash_addr}"),
+            timings,
+            std::sync::Arc::new(|| Box::pin(std::future::ready(true))),
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            super::fetch_remote_subscription(
+                &format!("http://{sub_addr}/sub"),
+                &reqwest::Client::new(),
+                diagnoser,
+            ),
+        )
+        .await
+        .expect("fetch must return rather than wait for its own diagnosis");
+        assert_eq!(
+            result.unwrap_err().failure.kind,
+            crate::models::SubFailureKind::NodeDead
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_arriving_during_early_check_wins_over_late_dead_verdict() {
+        use axum::{
+            extract::{Path, State},
+            http::StatusCode,
+            response::Json,
+            routing::get,
+            Router,
+        };
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::watch;
+
+        #[derive(Clone)]
+        struct ControlledClash {
+            probe_started: watch::Sender<bool>,
+            probe_release: watch::Receiver<bool>,
+        }
+
+        async fn selector() -> Json<serde_json::Value> {
+            Json(json!({"now":"node-a","all":["node-a"]}))
+        }
+
+        async fn delay(
+            State(control): State<ControlledClash>,
+            Path(tag): Path<String>,
+        ) -> (StatusCode, Json<serde_json::Value>) {
+            if tag != "direct" {
+                let _ = control.probe_started.send(true);
+                let mut release = control.probe_release.clone();
+                let _ = release.changed().await;
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"message":"Timeout"})),
+                );
+            }
+            (StatusCode::OK, Json(json!({"delay":43})))
+        }
+
+        let (probe_started, mut probe_started_rx) = watch::channel(false);
+        let (probe_release_tx, probe_release_rx) = watch::channel(false);
+        let clash = Router::new()
+            .route("/proxies/proxy", get(selector))
+            .route("/proxies/{tag}/delay", get(delay))
+            .with_state(ControlledClash {
+                probe_started,
+                probe_release: probe_release_rx,
+            });
+        let clash_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clash_addr = clash_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(clash_listener, clash).await.unwrap();
+        });
+
+        let (respond_tx, respond_rx) = watch::channel(false);
+        let (written_tx, mut written_rx) = watch::channel(false);
+        let sub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sub_addr = sub_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = sub_listener.accept().await else {
+                return;
+            };
+            let mut respond = respond_rx;
+            if respond.changed().await.is_err() {
+                return;
+            }
+            let body = "proxies:\n  - name: node-a\n    type: ss\n    server: example.com\n    port: 8388\n    cipher: aes-128-gcm\n    password: password\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/yaml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            if socket.write_all(response.as_bytes()).await.is_ok() {
+                let _ = written_tx.send(true);
+            }
+        });
+
+        let timings = crate::services::subscription_diagnostics::RefreshDiagnosisTimings {
+            fetch_timeout: std::time::Duration::from_secs(5),
+            early_proxy_check: std::time::Duration::ZERO,
+            probe_timeout: std::time::Duration::from_millis(500),
+            controller_timeout: std::time::Duration::from_secs(1),
+            direct_tcp_timeout: std::time::Duration::from_millis(200),
+        };
+        let diagnoser = crate::services::subscription_diagnostics::RefreshDiagnoser::with_base(
+            true,
+            reqwest::Client::new(),
+            format!("http://{clash_addr}"),
+            timings,
+            std::sync::Arc::new(|| Box::pin(std::future::ready(true))),
+        );
+        let sub_url = format!("http://{sub_addr}/sub");
+        let client = reqwest::Client::new();
+        let fetch = tokio::spawn(async move {
+            super::fetch_remote_subscription(&sub_url, &client, diagnoser).await
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            probe_started_rx.changed(),
+        )
+        .await
+        .expect("probe must start")
+        .unwrap();
+        respond_tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), written_rx.changed())
+            .await
+            .expect("subscription answer must be written")
+            .unwrap();
+        probe_release_tx.send(true).unwrap();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), fetch)
+            .await
+            .expect("fetch must finish")
+            .unwrap()
+            .expect("subscription nodes must win over the later dead verdict");
+        assert_eq!(result.node_names, vec!["node-a"]);
+    }
+
+    #[test]
+    fn superseded_activation_error_skips_runtime_restore_decision() {
+        let state = std::sync::Arc::new(
+            crate::state::AppState::new(crate::models::Config::default()).unwrap(),
+        );
+        assert!(!super::activation_is_superseded(&state, 0));
+        state
+            .runtime_epoch
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(super::activation_is_superseded(&state, 0));
+    }
+
+    #[tokio::test]
+    async fn superseded_epoch_apply_leaves_store_config_and_core_untouched() {
+        let _store_lock = crate::test_support::subscription_store_lock().lock().await;
+        let old_config = Config::default();
+        let new_config = Config {
+            nodes: vec![
+                r#"{"type":"socks","tag":"manual","server":"example.com","server_port":1080}"#
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+        let state = app_state(old_config.clone());
+        let epoch = state
+            .runtime_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let store_before = crate::services::sub_nodes::load_sub_nodes().await;
+        crate::services::routing::supersede(&state);
+
+        let result = super::apply_persistent_config_change_with_epoch(
+            &state,
+            &old_config,
+            &new_config,
+            true,
+            SubFetchPolicy::CacheOnly,
+            epoch,
+        )
+        .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("superseded apply must fail"),
+        };
+
+        assert!(error.to_string().contains("START_CANCELLED"));
+        let current = state.config.read().await.clone();
+        assert_eq!(
+            serde_yaml::to_string(&current).unwrap(),
+            serde_yaml::to_string(&old_config).unwrap()
+        );
+        assert_eq!(
+            crate::services::sub_nodes::load_sub_nodes().await,
+            store_before
+        );
+        assert!(state.sing_process.lock().await.is_none());
+    }
+
+    #[test]
+    fn unchanged_refresh_decision_requires_same_live_core() {
+        assert!(super::refresh_can_leave_runtime_untouched(false, true));
+        assert!(!super::refresh_can_leave_runtime_untouched(true, true));
+        assert!(!super::refresh_can_leave_runtime_untouched(false, false));
+
+        assert!(super::refresh_core_undisturbed(false, false, None, None));
+        assert!(super::refresh_core_undisturbed(
+            true,
+            true,
+            Some(10),
+            Some(10)
+        ));
+        assert!(!super::refresh_core_undisturbed(
+            true,
+            true,
+            Some(10),
+            Some(11)
+        ));
+        assert!(!super::refresh_core_undisturbed(
+            true,
+            false,
+            Some(10),
+            Some(10)
+        ));
     }
 }

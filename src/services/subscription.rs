@@ -1,9 +1,12 @@
 use crate::error::{AppError, AppResult};
+use crate::models::{SubFailure, SubFailureKind};
 use crate::services::node_parser::{
     is_uri_subscription, parse_clash_proxies, parse_uri_subscription,
 };
+use std::fmt::{Display, Formatter};
 use std::path::Path;
 
+pub(crate) const DIRECT_REACHABILITY_HOST: &str = "223.5.5.5";
 const SUBSCRIPTION_USER_AGENT: &str = concat!("miao/", env!("CARGO_PKG_VERSION"));
 
 /// 订阅获取结果，包含节点和解析错误信息
@@ -62,87 +65,277 @@ impl FetchResult {
     }
 }
 
-pub async fn fetch_sub(link: &str, client: &reqwest::Client) -> AppResult<FetchResult> {
-    let text = read_subscription_text(link, client).await?;
-    parse_subscription_text(link, &text)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubFetchFailure {
+    pub failure: SubFailure,
+    pub diagnostic: String,
+    pub network_unreachable: bool,
 }
 
-async fn read_subscription_text(link: &str, client: &reqwest::Client) -> AppResult<String> {
-    if let Some(path) = local_subscription_path(link) {
-        return tokio::fs::read_to_string(path).await.map_err(|e| {
-            AppError::context(
-                format!(
-                    "Failed to read subscription file {}",
-                    redact_subscription_link(link)
-                ),
-                e,
-            )
-        });
+impl SubFetchFailure {
+    pub fn new(kind: SubFailureKind, diagnostic: impl Into<String>) -> Self {
+        Self {
+            failure: SubFailure::new(kind),
+            diagnostic: diagnostic.into(),
+            network_unreachable: false,
+        }
     }
 
-    let res = client
-        .get(link)
-        .header(reqwest::header::USER_AGENT, SUBSCRIPTION_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| {
-            AppError::context(
-                format!(
-                    "Failed to fetch subscription from {}",
-                    redact_subscription_link(link)
-                ),
-                e,
-            )
-        })?
-        .error_for_status()
-        .map_err(|e| {
-            AppError::context(
-                format!(
-                    "Subscription server returned HTTP error for {}",
-                    redact_subscription_link(link)
-                ),
-                e,
-            )
-        })?;
-
-    let status = res.status();
-    if !status.is_success() {
-        return Err(AppError::message(format!(
-            "Subscription server returned HTTP {} from {}",
-            status,
-            redact_subscription_link(link)
-        )));
+    fn http(kind: SubFailureKind, status: reqwest::StatusCode) -> Self {
+        Self {
+            failure: SubFailure::http(kind, status.as_u16()),
+            diagnostic: format!("subscription server returned HTTP {status}"),
+            network_unreachable: false,
+        }
     }
+}
 
-    res.text().await.map_err(|e| {
-        AppError::context(
-            format!(
-                "Failed to read subscription response from {}",
-                redact_subscription_link(link)
-            ),
-            e,
-        )
+impl Display for SubFetchFailure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.diagnostic)
+    }
+}
+
+impl std::error::Error for SubFetchFailure {}
+
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut current = Some(error);
+    while let Some(err) = current {
+        texts.push(err.to_string().to_ascii_lowercase());
+        current = err.source();
+    }
+    texts
+}
+
+fn io_errors<'a>(error: &'a (dyn std::error::Error + 'static)) -> Vec<&'a std::io::Error> {
+    let mut errors = Vec::new();
+    let mut current = Some(error);
+    while let Some(err) = current {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            errors.push(io);
+        }
+        current = err.source();
+    }
+    errors
+}
+
+fn is_dns_lookup_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    error_chain(error).iter().any(|text| {
+        text.contains("dns error")
+            || text.contains("failed to lookup")
+            || text.contains("temporary failure in name resolution")
+            || text.contains("name or service not known")
     })
 }
 
-pub(crate) fn parse_subscription_text(link: &str, text: &str) -> AppResult<FetchResult> {
+fn is_certificate_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    error_chain(error).iter().any(|text| {
+        text.contains("invalid peer certificate")
+            || text.contains("certificate verify")
+            || text.contains("certificate has expired")
+            || text.contains("unknown issuer")
+            || text.contains("bad certificate")
+    })
+}
+
+fn is_network_unreachable(error: &reqwest::Error) -> bool {
+    io_errors(error).iter().any(|io| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
+        )
+    }) || error_chain(error)
+        .iter()
+        .any(|text| text.contains("network is unreachable") || text.contains("no route to host"))
+}
+
+fn classify_reqwest_error(error: &reqwest::Error) -> SubFailureKind {
+    if error.is_timeout() {
+        SubFailureKind::Timeout
+    } else if error.is_redirect() {
+        SubFailureKind::ProviderError
+    } else if is_dns_lookup_failure(error) {
+        SubFailureKind::Dns
+    } else if is_certificate_failure(error) {
+        SubFailureKind::Certificate
+    } else {
+        SubFailureKind::Connect
+    }
+}
+
+fn innermost_cause(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut innermost = error;
+    while let Some(source) = innermost.source() {
+        innermost = source;
+    }
+    let text = innermost.to_string();
+    (!text.is_empty() && text != error.to_string()).then_some(text)
+}
+
+fn reqwest_failure(error: reqwest::Error) -> SubFetchFailure {
+    let network_unreachable = is_network_unreachable(&error);
+    let kind = classify_reqwest_error(&error);
+    let cause = innermost_cause(&error);
+    let mut diagnostic = error.without_url().to_string();
+    if let Some(cause) = cause {
+        if !diagnostic.contains(&cause) {
+            diagnostic.push_str(": ");
+            diagnostic.push_str(&cause);
+        }
+    }
+    let diagnostic = if diagnostic.trim().is_empty() {
+        match kind {
+            SubFailureKind::Dns => "subscription host lookup failed".to_string(),
+            SubFailureKind::Certificate => "subscription server certificate rejected".to_string(),
+            SubFailureKind::Timeout => "subscription request timed out".to_string(),
+            _ => "subscription connection failed".to_string(),
+        }
+    } else {
+        diagnostic
+    };
+    SubFetchFailure {
+        failure: SubFailure::new(kind),
+        diagnostic,
+        network_unreachable,
+    }
+}
+
+fn status_kind(status: reqwest::StatusCode) -> SubFailureKind {
+    match status.as_u16() {
+        404 | 410 => SubFailureKind::LinkGone,
+        401 | 403 => SubFailureKind::AccessDenied,
+        429 => SubFailureKind::RateLimited,
+        _ => SubFailureKind::ProviderError,
+    }
+}
+
+fn no_nodes_failure(diagnostic: impl Into<String>) -> SubFetchFailure {
+    SubFetchFailure::new(SubFailureKind::NoNodes, diagnostic)
+}
+
+fn local_failure(diagnostic: impl Into<String>) -> SubFetchFailure {
+    SubFetchFailure::new(SubFailureKind::Local, diagnostic)
+}
+
+fn explicit_port(link: &str) -> Option<u16> {
+    let after_scheme = link.split_once("://").map(|(_, rest)| rest)?;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or_else(|| {
+            after_scheme
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default()
+        });
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return rest[end + 1..]
+            .strip_prefix(':')
+            .and_then(|port| port.parse().ok());
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    if host.contains(':') {
+        return None;
+    }
+    port.parse().ok()
+}
+
+fn format_host(host: &str, port: Option<u16>) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    }
+}
+
+/// 主机标签只含主机名和显式端口，绝不带用户info、路径、查询或 fragment。
+pub(crate) fn subscription_host_label(link: &str) -> String {
+    let Ok(url) = url::Url::parse(link) else {
+        return "unknown".to_string();
+    };
+    let Some(host) = url.host_str() else {
+        return "unknown".to_string();
+    };
+    format_host(host, explicit_port(link))
+}
+
+/// 日志里只允许出现 scheme://host[:port]。
+pub(crate) fn subscription_log_target(link: &str) -> String {
+    let Ok(url) = url::Url::parse(link) else {
+        return "subscription".to_string();
+    };
+    format!("{}://{}", url.scheme(), subscription_host_label(link))
+}
+
+#[cfg(test)]
+pub async fn fetch_sub(link: &str, client: &reqwest::Client) -> AppResult<FetchResult> {
+    fetch_sub_structured(link, client)
+        .await
+        .map_err(|error| AppError::message(error.diagnostic))
+}
+
+pub async fn fetch_sub_structured(
+    link: &str,
+    client: &reqwest::Client,
+) -> Result<FetchResult, SubFetchFailure> {
+    let text = read_subscription_text(link, client).await?;
+    let result = parse_subscription_text(link, &text).map_err(|error| {
+        if local_subscription_path(link).is_some() {
+            local_failure(error.to_string())
+        } else {
+            no_nodes_failure(error.to_string())
+        }
+    })?;
+    if result.node_names.is_empty() {
+        return Err(no_nodes_failure(result.no_nodes_message()));
+    }
+    Ok(result)
+}
+
+async fn read_subscription_text(
+    link: &str,
+    client: &reqwest::Client,
+) -> Result<String, SubFetchFailure> {
+    if let Some(path) = local_subscription_path(link) {
+        return tokio::fs::read_to_string(path).await.map_err(|error| {
+            local_failure(format!("local subscription file is unreadable: {error}"))
+        });
+    }
+
+    let response = client
+        .get(link)
+        .header(reqwest::header::USER_AGENT, SUBSCRIPTION_USER_AGENT)
+        .send()
+        .await
+        .map_err(reqwest_failure)?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(SubFetchFailure::http(status_kind(status), status));
+    }
+
+    response.text().await.map_err(reqwest_failure)
+}
+
+pub(crate) fn parse_subscription_text(_link: &str, text: &str) -> AppResult<FetchResult> {
     if text.trim().is_empty() {
-        return Err(AppError::message(format!(
-            "Subscription response is empty from {}",
-            redact_subscription_link(link)
-        )));
+        return Err(AppError::message("Subscription response is empty"));
     }
 
     let parse_result = if is_uri_subscription(text) {
         parse_uri_subscription(text)?
     } else {
-        parse_clash_proxies(text).map_err(|_| {
-            AppError::message(format!(
-                "Failed to parse subscription YAML from {}",
-                redact_subscription_link(link)
-            ))
-        })?
+        parse_clash_proxies(text)
+            .map_err(|_| AppError::message("Failed to parse subscription YAML"))?
     };
 
     let total_count = parse_result.total_count;
@@ -175,17 +368,6 @@ fn local_subscription_path(link: &str) -> Option<&str> {
     } else {
         None
     }
-}
-
-fn redact_subscription_link(link: &str) -> String {
-    let mut output = link.to_string();
-    for key in ["token", "access_token", "password", "passwd", "key"] {
-        let pattern = format!(r"(?i)({}=)[^&\s]+", regex::escape(key));
-        if let Ok(re) = regex::Regex::new(&pattern) {
-            output = re.replace_all(&output, "${1}<redacted>").to_string();
-        }
-    }
-    output
 }
 
 #[cfg(test)]
@@ -295,7 +477,7 @@ mod tests {
             .unwrap_err();
         let message = err.to_string();
 
-        assert!(message.contains("Subscription server returned HTTP error"));
+        assert!(message.contains("subscription server returned HTTP 500"));
         assert!(message.contains("500"));
     }
 
@@ -500,18 +682,6 @@ proxies:
     }
 
     #[test]
-    fn redact_subscription_link_hides_sensitive_query_values() {
-        let redacted = redact_subscription_link(
-            "https://example.com/sub?token=secret-token&foo=bar&password=secret-pass",
-        );
-
-        assert_eq!(
-            redacted,
-            "https://example.com/sub?token=<redacted>&foo=bar&password=<redacted>"
-        );
-    }
-
-    #[test]
     fn local_subscription_path_accepts_absolute_and_file_urls() {
         assert_eq!(
             local_subscription_path("/tmp/sub.txt"),
@@ -634,5 +804,200 @@ proxies:
         assert_eq!(result.nodes.len(), 1);
         assert_eq!(result.errors.len(), 1);
         assert!(result.errors[0].contains("<index 0>"));
+    }
+
+    async fn response_server(
+        status: axum::http::StatusCode,
+        body: &'static str,
+    ) -> std::net::SocketAddr {
+        use axum::{routing::get, Router};
+        let app = Router::new()
+            .route("/sub", get(move || async move { (status, body) }))
+            .route("/sub/{*rest}", get(move || async move { (status, body) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn http_statuses_map_to_structured_failure_kinds() {
+        for (status, kind) in [
+            (axum::http::StatusCode::NOT_FOUND, SubFailureKind::LinkGone),
+            (axum::http::StatusCode::GONE, SubFailureKind::LinkGone),
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                SubFailureKind::AccessDenied,
+            ),
+            (
+                axum::http::StatusCode::FORBIDDEN,
+                SubFailureKind::AccessDenied,
+            ),
+            (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                SubFailureKind::RateLimited,
+            ),
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                SubFailureKind::ProviderError,
+            ),
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                SubFailureKind::ProviderError,
+            ),
+        ] {
+            let addr = response_server(status, "no").await;
+            let error = fetch_sub_structured(
+                &format!("http://user:secret@{addr}/sub/private/path?token=secret"),
+                &reqwest::Client::new(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.failure.kind, kind, "HTTP {status}");
+            assert_eq!(error.failure.http_status, Some(status.as_u16()));
+            assert!(!error.diagnostic.contains("secret"));
+            assert!(!error.diagnostic.contains("/private/path"));
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_loop_is_a_provider_error_without_status() {
+        use axum::{response::Redirect, routing::get, Router};
+        let app = Router::new().route("/sub", get(|| async { Redirect::to("/sub") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let error = fetch_sub_structured(
+            &format!("http://user:secret@{addr}/sub?token=secret"),
+            &reqwest::Client::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.failure.kind, SubFailureKind::ProviderError);
+        assert_eq!(error.failure.http_status, None);
+        assert!(!error.diagnostic.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn empty_html_and_json_answers_are_no_nodes() {
+        for body in ["", "<html>expired</html>", r#"{"error":"expired"}"#] {
+            let addr = response_server(axum::http::StatusCode::OK, body).await;
+            let error =
+                fetch_sub_structured(&format!("http://{addr}/sub"), &reqwest::Client::new())
+                    .await
+                    .unwrap_err();
+            assert_eq!(error.failure.kind, SubFailureKind::NoNodes, "body {body:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_and_closed_connections_are_connect_failures_without_secrets() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let refused = fetch_sub_structured(
+            &format!("http://user:secret@{refused_addr}/private?token=secret"),
+            &reqwest::Client::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.failure.kind, SubFailureKind::Connect);
+        assert!(refused.diagnostic.contains("Connection refused"));
+        assert!(!refused.diagnostic.contains("secret"));
+        assert!(!refused.diagnostic.contains("/private"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                drop(socket);
+            }
+        });
+        let closed = fetch_sub_structured(&format!("http://{addr}/sub"), &reqwest::Client::new())
+            .await
+            .unwrap_err();
+        assert_eq!(closed.failure.kind, SubFailureKind::Connect);
+    }
+
+    #[tokio::test]
+    async fn incomplete_answer_within_client_timeout_is_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    drop(socket);
+                });
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let error = fetch_sub_structured(&format!("http://{addr}/sub"), &client)
+            .await
+            .unwrap_err();
+        assert_eq!(error.failure.kind, SubFailureKind::Timeout);
+    }
+
+    #[test]
+    fn lookup_and_certificate_text_recognition_is_isolated() {
+        struct Chain {
+            text: &'static str,
+            source: Option<&'static Chain>,
+        }
+        impl std::fmt::Debug for Chain {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.text)
+            }
+        }
+        impl std::fmt::Display for Chain {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.text)
+            }
+        }
+        impl std::error::Error for Chain {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source.map(|source| source as _)
+            }
+        }
+        static DNS: Chain = Chain {
+            text: "dns error: failed to lookup address information",
+            source: None,
+        };
+        static WRAP: Chain = Chain {
+            text: "client error",
+            source: Some(&DNS),
+        };
+        static CERT: Chain = Chain {
+            text: "invalid peer certificate: certificate has expired",
+            source: None,
+        };
+        assert!(is_dns_lookup_failure(&WRAP));
+        assert!(is_certificate_failure(&CERT));
+        assert!(!is_dns_lookup_failure(&CERT));
+    }
+
+    #[test]
+    fn host_and_log_labels_never_include_userinfo_path_or_query() {
+        let link = "https://user:secret@example.com:8443/private/path?token=secret#frag";
+        assert_eq!(subscription_host_label(link), "example.com:8443");
+        assert_eq!(subscription_log_target(link), "https://example.com:8443");
+        assert_eq!(
+            subscription_host_label("https://[2001:db8::1]:444/sub?token=secret"),
+            "[2001:db8::1]:444"
+        );
     }
 }

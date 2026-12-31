@@ -826,6 +826,7 @@ html[data-embed-mode='true'] .right-column {
     color: var(--text-muted);
     font-size: 11px;
     margin-top: 2px;
+    overflow-wrap: anywhere;
 }
 .list-row-meta.error {
     color: var(--danger);
