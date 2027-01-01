@@ -45,6 +45,15 @@ sudo ./miao --mode global --vps-host 203.0.113.10
 
 默认使用 root、SSH 22/TCP、本机 SSH 密钥及节点 543/UDP；远端需满足 Linux 和初始化系统要求，端口须自行放行。密码认证和过程说明见 [CLI 启动](docs/cli-startup.md)，自定义节点端口、NAT 等使用 [网页 VPS 部署](docs/vps-deployment.md)。
 
+## 开机自动启动
+
+[开机自动启动](docs/cli-startup.md#开机自动启动)默认关闭。使用 systemd 或 OpenWrt procd 时，可在面板状态卡勾选“开机自动启动”，也可用 root 身份运行以下命令。
+
+```bash
+./miao service install     # 开启
+./miao service uninstall   # 卸载启动项
+```
+
 ## 使用指南
 
 | 内容 | 文档 |

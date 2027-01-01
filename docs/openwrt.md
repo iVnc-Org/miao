@@ -6,6 +6,10 @@ Miao 支持 amd64、arm64 的 OpenWrt。全局和进程模式需要可用的 `/d
 
 安装时使用对应架构的 Linux release 产物，其 Rust 程序使用 musl，内嵌 sing-box 关闭 CGO。自行构建时同样需要 musl 目标与静态内核；普通发行版上的 glibc 构建不能直接代替 OpenWrt 产物。
 
+## 开机自动启动
+
+以 root 身份运行 `./miao service install`，详见[开机自动启动](cli-startup.md#开机自动启动)。sysupgrade 默认不会保留 `/etc/init.d/miao` 和 Miao 二进制文件。要保留它们，请把这两个文件的绝对路径分别写入 `/etc/sysupgrade.conf`。
+
 ## 自动适配流量接管
 
 启动服务即可使用，接管方式由 Miao 自动配置。网页只显示适配进度与运行状态，具体实现和回退原因放在只读的“网络诊断”中。

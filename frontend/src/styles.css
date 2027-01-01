@@ -2049,6 +2049,10 @@ html[data-embed-mode='true'] .modal-card {
     padding: 10px 16px;
     border-bottom: 1px solid var(--border-soft);
 }
+.status-card .auto-switch-row {
+    border-top: 1px solid var(--border-soft);
+    border-bottom: 0;
+}
 .auto-switch-control {
     margin: 0;
 }

@@ -105,6 +105,42 @@ export function useStatus() {
   return { status, setStatus, fetchStatus }
 }
 
+export function useAutostart(apiCall) {
+  const [autostart, setAutostart] = useState(null)
+
+  const fetchAutostart = useCallback(async () => {
+    try {
+      const response = await fetch('/api/autostart')
+      const payload = await response.json()
+      if (payload.success && payload.data) {
+        setAutostart(payload.data)
+        return payload.data
+      }
+    } catch {
+      // ignore
+    }
+    return null
+  }, [])
+
+  const toggleAutostart = useCallback(async (enabled) => {
+    try {
+      const result = await apiCall('autostart', {
+        method: 'PUT',
+        body: JSON.stringify({ enabled }),
+      }, 'autostart')
+      setAutostart(result.data)
+    } catch (error) {
+      const current = await fetchAutostart()
+      if (current?.file && error.data?.code === current.reason?.code) {
+        error.data = { ...error.data, file: current.file }
+      }
+      throw error
+    }
+  }, [apiCall, fetchAutostart])
+
+  return { autostart, fetchAutostart, toggleAutostart }
+}
+
 export function useSubs() {
   const [subs, setSubs] = useState([])
 

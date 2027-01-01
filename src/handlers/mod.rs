@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod clash;
 pub mod nodes;
 pub mod proxy;

@@ -19,6 +19,34 @@ sudo ./miao --nopasswd              # 本次免密码进入面板，沿用代理
 
 `--nopasswd` 可与 `--mode` 或 `--no-start` 配合使用，仅改变本次面板访问方式，不改写已有密码；不能与 `--password` 或 `password set` 同用。去掉参数后恢复密码登录。iVnc 默认以 `--nopasswd` 启动嵌入面板，详见 [面板认证](panel-auth.md)。
 
+## 开机自动启动
+
+默认关闭。面板状态卡的开关只添加或删除启动项，当前 Miao 继续运行。开机时 Miao 会打开面板，按上次记录恢复代理的运行或停止状态。
+
+```bash
+./miao service install     # 需要 root
+./miao service status
+./miao service uninstall   # 需要 root
+```
+
+- `install` 显示二进制文件、数据目录和配置路径。没有 Miao 运行时立即启动服务，等待该服务的面板响应。启动失败或 60 秒内未响应时，先停止服务，再恢复原文件和启用状态。首次安装失败会撤销安装。
+- 手动启动的 Miao 继续运行，下次开机由服务接管。要立即切换，先按 Ctrl+C 停止它，再运行 `systemctl start miao` 或 `/etc/init.d/miao start`。服务已运行时，重新安装只更新启动项，新参数在下次启动服务时生效。
+- `status` 可由普通用户运行，显示安装、启用、运行状态和启动路径。查看日志请用 `journalctl -u miao`（systemd）或 `logread -e miao`（OpenWrt）。
+- `uninstall` 先停止由该启动项运行的 Miao，再删除启动项。手动启动的 Miao 和用户数据保留。
+
+三条命令都可在 `service` 前加 `--config PATH`。仅 `install` 还接受 `--socks-listen ADDR` 和 `--socks-port PORT`。服务沿用安装时的 `HOME`，记录显式指定的配置绝对路径和 SOCKS 参数。面板开关采用当前进程的启动参数。密码、`--nopasswd`、`--mode`、`--no-start` 和 VPS 选项均不能与 `service` 合用。
+
+systemd 创建 `/etc/systemd/system/miao.service`，OpenWrt procd 创建 `/etc/init.d/miao`。服务直接使用当前二进制文件，建议放在仅 root 可写的 `/usr/local/bin`。移动后从新路径重新运行 `service install`，并带上原先指定的选项。原地升级无需重装。
+
+以下情况会拒绝安装。
+
+- 由 iVnc 管理、无法识别 systemd 或 procd、配置无法解析，或面板端口被其他程序占用。若端口上已有手动启动的 Miao，请核对它的二进制文件、数据目录和配置路径是否与服务一致。
+- 已有其他启动项指向同一程序，或服务文件属于用户、被手工修改、被屏蔽或从其他位置加载。Miao 只覆盖和删除带有完整管理标记及校验值的文件，保留用户的 systemd drop-in。
+- 程序、数据目录或 `--config` 指定的配置文件位于重启后会消失的存储（如 `/tmp`、`/run`、`/dev/shm`、tmpfs 或 OpenWrt 的 `/var`）。若运行中的程序已被替换，请先重启 Miao。
+- 路径含控制字符或不是 UTF-8。systemd 的程序路径还需避开单引号、双引号和反斜杠。SELinux 强制模式下若文件标签阻止执行，请移到 `/usr/local/bin` 并运行 `restorecon`。
+
+直接启动 Miao 时会先绑定面板端口。端口上已有 Miao 时，新进程提示 `Miao 已在运行（PID …）` 并以 75 退出。其他程序占用端口时退出码为 1。
+
 ## 一条命令部署并启用全局代理
 
 将示例 IP 替换为你的 VPS 地址。

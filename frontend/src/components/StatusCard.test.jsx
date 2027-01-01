@@ -1,4 +1,6 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { useEffect } from 'react'
+import { useApi, useAutostart } from '../hooks/useApi.js'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import { StatusCard } from './StatusCard.jsx'
 import { LOCALE_STORAGE_KEY, PrefsProvider } from '../i18n.jsx'
@@ -182,4 +184,160 @@ it('renders recovery copy in English', () => {
   expect(screen.getByText('Reason: CORE_EXITED: code 1: bad config')).toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Retry now' })).toBeInTheDocument()
   window.localStorage.removeItem(LOCALE_STORAGE_KEY)
+})
+
+const autostart = {
+  supported: true,
+  init: 'systemd',
+  state: 'off',
+  running_as_service: false,
+  writable_by_others: false,
+  file: '/etc/systemd/system/miao.service',
+  reason: null,
+}
+
+it('puts the boot switch below the controls and keeps it busy until the change finishes', async () => {
+  let finish
+  const onToggleAutostart = vi.fn(() => new Promise((resolve) => { finish = resolve }))
+  const card = (state) => <StatusCard {...props} autostart={{ ...autostart, state }} onToggleAutostart={onToggleAutostart} />
+  const { container, rerender } = render(card('off'))
+  const toggle = screen.getByRole('switch', { name: '开机自动启动' })
+  const row = container.querySelector('.status-card-body + .auto-switch-row')
+  expect(row).toContainElement(toggle)
+  expect(toggle).toHaveAccessibleDescription('机器重启后自动打开 Miao 面板，并恢复代理上次的运行或停止状态。')
+  expect(toggle).not.toBeChecked()
+  expect(toggle).toBeEnabled()
+  fireEvent.click(toggle)
+  expect(onToggleAutostart).toHaveBeenCalledWith(true)
+  expect(toggle).toBeDisabled()
+  expect(toggle).toHaveAttribute('aria-busy', 'true')
+  expect(row.querySelector('.spin')).toBeInTheDocument()
+  await act(async () => finish())
+  rerender(card('on'))
+  expect(toggle).toBeEnabled()
+  expect(toggle).toBeChecked()
+  expect(toggle).toHaveAccessibleDescription('下次开机生效，本次运行不受影响。')
+  expect(row.querySelector('.spin')).not.toBeInTheDocument()
+  fireEvent.click(toggle)
+  expect(onToggleAutostart).toHaveBeenLastCalledWith(false)
+  await act(async () => finish())
+  rerender(card('off'))
+  expect(toggle).toHaveAccessibleDescription('正在运行的 Miao 会继续运行。')
+})
+
+it.each(['on', 'other_program'])('can turn off %s even with an external startup entry', async (state) => {
+  const onToggleAutostart = vi.fn().mockResolvedValue()
+  render(<StatusCard {...props} autostart={{
+    ...autostart, state, running_as_service: true, writable_by_others: true,
+    reason: { code: 'AUTOSTART_EXTERNAL_START', message: '/etc/rc.local' },
+  }} onToggleAutostart={onToggleAutostart} />)
+  const toggle = screen.getByRole('switch')
+  expect(toggle).toBeChecked()
+  expect(toggle).toBeEnabled()
+  if (state === 'on') {
+    expect(screen.getByText(/\/usr\/local\/bin/)).toBeInTheDocument()
+  } else {
+    expect(toggle).toHaveAccessibleDescription(/另一个 Miao/)
+  }
+  await act(async () => fireEvent.click(toggle))
+  expect(onToggleAutostart).toHaveBeenCalledWith(false)
+})
+
+it.each([
+  ['AUTOSTART_UNSUPPORTED_INIT', false, /OpenRC/],
+  ['AUTOSTART_VOLATILE_BINARY', true, /二进制文件位于/],
+  ['AUTOSTART_BINARY_REPLACED', true, /请先重启 Miao/],
+  ['AUTOSTART_INIT_CHECK_FAILED', true, /无法检查系统服务状态/],
+  ['NEW_CODE', true, /backend/],
+])('disables off with reason %s', (code, supported, help) => {
+  render(<StatusCard {...props} autostart={{ ...autostart, supported, reason: { code, message: 'backend' } }} />)
+  expect(screen.getByRole('switch')).toBeDisabled()
+  expect(screen.getByRole('switch')).toHaveAccessibleDescription(help)
+})
+
+it.each(['zh', 'en'])('explains a volatile config path in %s', (locale) => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
+  const reason = { code: 'AUTOSTART_VOLATILE_CONFIG', message: 'backend' }
+  render(<PrefsProvider><StatusCard {...props} autostart={{ ...autostart, reason }} /></PrefsProvider>)
+  const toggle = screen.getByRole('switch')
+  expect(toggle).toBeDisabled()
+  expect(toggle).toHaveAccessibleDescription(locale === 'zh' ? /配置文件.*持久位置/ : /configuration file.*persistent storage/)
+})
+
+it('hides the switch for an embedded panel', () => {
+  render(<StatusCard {...props} autostart={{ ...autostart, supported: false, reason: { code: 'AUTOSTART_EMBEDDED' } }} />)
+  expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+})
+
+it.each(['zh', 'en'])('names conflicting files in %s and offers a remedy', (locale) => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
+  const file = '/etc/systemd/system/custom.service'
+  const card = (state, code) => (
+    <PrefsProvider>
+      <StatusCard {...props} autostart={{ ...autostart, state, file, reason: { code } }} />
+    </PrefsProvider>
+  )
+  const { rerender } = render(card('external', 'AUTOSTART_EXTERNAL_START'))
+  const toggle = screen.getByRole('switch', { name: locale === 'zh' ? '开机自动启动' : 'Start at boot' })
+  expect(toggle).toBeDisabled()
+  expect(toggle).toHaveAccessibleDescription(locale === 'zh' ? /开机时启动/ : /at boot/)
+  expect(toggle).toHaveAccessibleDescription(/custom\.service/)
+  for (const [state, code] of [
+    ['foreign', 'AUTOSTART_FOREIGN_FILE'],
+    ['foreign', 'AUTOSTART_LOADED_ELSEWHERE'],
+    ['modified', 'AUTOSTART_MODIFIED_FILE'],
+  ]) {
+    rerender(card(state, code))
+    expect(toggle).toBeDisabled()
+    expect(toggle).not.toBeChecked()
+    expect(toggle).toHaveAccessibleDescription(/custom\.service/)
+    expect(toggle).toHaveAccessibleDescription(locale === 'zh' ? /移除或重命名/ : /Remove or rename/)
+  }
+})
+
+it('reloads the actual state after a 409 and translates the refusal using the new file', async () => {
+  const showToast = vi.fn()
+  const reason = { code: 'AUTOSTART_LOADED_ELSEWHERE', message: 'backend' }
+  const file = '/run/systemd/system/miao.service'
+  const fetch = vi.fn()
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, data: autostart }) })
+    .mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ success: false, data: reason }) })
+    .mockResolvedValueOnce({ ok: true, json: async () => ({
+      success: true, data: { ...autostart, state: 'foreign', file, reason },
+    }) })
+  vi.stubGlobal('fetch', fetch)
+  function ConnectedCard() {
+    const { apiCall } = useApi({ setLoadingAction: vi.fn() })
+    const { autostart, fetchAutostart, toggleAutostart } = useAutostart(apiCall)
+    useEffect(() => { fetchAutostart() }, [fetchAutostart])
+    return <StatusCard {...props} autostart={autostart} onToggleAutostart={toggleAutostart} showToast={showToast} />
+  }
+  try {
+    render(<ConnectedCard />)
+    const toggle = await screen.findByRole('switch')
+    fireEvent.click(toggle)
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith(expect.stringContaining(file), 'error'))
+    expect(toggle).toBeDisabled()
+    expect(toggle).toHaveAccessibleDescription(/systemd 已加载 \/run\/systemd/)
+    expect(fetch.mock.calls.map(([url, options]) => [url, options?.method || 'GET'])).toEqual([
+      ['/api/autostart', 'GET'], ['/api/autostart', 'PUT'], ['/api/autostart', 'GET'],
+    ])
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ enabled: true })
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each(['zh', 'en'])('keeps the backend detail in translated step errors in %s', async (locale) => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
+  const showToast = vi.fn()
+  const error = new Error('backend')
+  error.data = { code: 'AUTOSTART_STEP_ENABLE', message: 'enable failed' }
+  render(<PrefsProvider><StatusCard {...props} autostart={autostart}
+    onToggleAutostart={vi.fn().mockRejectedValue(error)} showToast={showToast} /></PrefsProvider>)
+  await act(async () => fireEvent.click(screen.getByRole('switch')))
+  expect(showToast).toHaveBeenCalledWith(expect.stringMatching(
+    locale === 'zh' ? /更改开机自动启动失败。enable failed/ : /Could not change.*enable failed/
+  ), 'error')
+  expect(screen.getByRole('switch')).toBeEnabled()
 })

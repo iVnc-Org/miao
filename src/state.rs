@@ -42,6 +42,7 @@ pub struct AppState {
     pub upgrade_cancel: StdMutex<Option<u64>>,
     pub status_requested_at: StdMutex<Option<Instant>>,
     pub node_health: StdMutex<NodeHealthRuntime>,
+    pub autostart: StdMutex<crate::services::autostart::Context>,
 }
 
 #[derive(Clone, Default)]
@@ -128,6 +129,9 @@ impl AppState {
             upgrade_cancel: StdMutex::new(None),
             status_requested_at: StdMutex::new(None),
             node_health: StdMutex::new(NodeHealthRuntime::unknown()),
+            autostart: StdMutex::new(crate::services::autostart::Context::production(
+                None, None, None, embedded,
+            )),
         })
     }
 }

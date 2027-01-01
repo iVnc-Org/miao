@@ -2,6 +2,7 @@ export {
   useToast,
   useApi,
   useStatus,
+  useAutostart,
   useSubs,
   useNodes,
   useNodeInventory,
