@@ -557,7 +557,7 @@ export function useDelays() {
   const testDelay = useCallback(async (clashApiBase, nodeName) => {
     setTestingNodes((prev) => ({ ...prev, [nodeName]: true }))
     try {
-      const response = await fetch(`${clashApiBase}/proxies/${encodeURIComponent(nodeName)}/delay?timeout=3000&url=http://www.gstatic.com/generate_204`)
+      const response = await fetch(`${clashApiBase}/proxies/${encodeURIComponent(nodeName)}/delay?timeout=3000&url=https://www.gstatic.com/generate_204`)
       if (!response.ok) {
         setDelays((prev) => ({ ...prev, [nodeName]: -1 }))
         return

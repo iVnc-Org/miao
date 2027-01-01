@@ -33,6 +33,8 @@ describe('useDelays', () => {
       await result.current.testDelay('/api/clash', 'cached')
     })
 
+    const request = new URL(fetch.mock.calls[0][0], window.location.origin)
+    expect(request.searchParams.get('url')).toBe('https://www.gstatic.com/generate_204')
     expect(result.current.delays).toEqual({ cached: 35, timeout: -1 })
     await waitFor(() => {
       expect(JSON.parse(window.localStorage.getItem(DELAY_RESULTS_STORAGE_KEY))).toEqual({

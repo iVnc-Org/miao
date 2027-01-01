@@ -15,6 +15,7 @@ pub mod share_ports;
 pub mod singbox;
 pub mod startup;
 pub mod sub_nodes;
+pub mod sub_schedule;
 pub mod subscription;
 pub mod subscription_diagnostics;
 pub mod supervisor;

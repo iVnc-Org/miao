@@ -91,6 +91,9 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<ApiResponse<
         crate::state::NodeHealthRuntime::unknown()
     }
     .api(auto_switch, Instant::now());
+    let sub_update =
+        crate::services::sub_schedule::status(&state, &config, uptime_secs.filter(|_| running))
+            .await;
 
     success(
         if running { "running" } else { "stopped" },
@@ -101,6 +104,7 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<ApiResponse<
             tun: config.tun,
             runtime,
             node_health,
+            sub_update,
             pid,
             uptime_secs,
             warning,

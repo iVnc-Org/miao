@@ -2,7 +2,7 @@ use futures::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -759,14 +759,12 @@ async fn restore_previous_stopped_config(
 
 /// 什么时候允许联网抓订阅。
 ///
-/// 订阅链接常常只有几分钟有效期，所以"顺手刷新一下"不是善意而是破坏：抓取必然失败，
-/// 而失败会连锁触发回滚。默认一律走本地缓存，只有用户明确要求时才联网。
+/// 短时效链接很快就会失效。平时只用本地缓存，启用定时更新后另按链接抓取。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubFetchPolicy {
-    /// 永不联网。除下面三种情形外的所有路径都用这个。
+    /// 永不联网。
     CacheOnly,
     /// 仅当缓存里一个节点都没有时抓一次（首装、用户删了 ~/.miao、缓存 schema 升级）。
-    /// 这是唯一无需用户手势即可联网的路径。
     CacheOrBootstrap,
     /// 抓取全部。仅由用户点击"刷新订阅"触发。
     FetchAll,
@@ -915,20 +913,29 @@ async fn fetch_remote_subscription(
     }
 }
 
-async fn fetch_subscriptions_with_diagnoser(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefreshKind {
+    Standard,
+    Scheduled,
+}
+
+pub(super) type SubscriptionResults = Vec<(
+    String,
+    Result<super::subscription::FetchResult, SubFetchFailure>,
+)>;
+
+pub(super) async fn fetch_subscriptions_with_diagnoser(
     urls: &[String],
     store: &SubNodeStore,
     state: &Arc<AppState>,
     diagnoser: Arc<crate::services::subscription_diagnostics::RefreshDiagnoser>,
-) -> Vec<(
-    String,
-    Result<crate::services::subscription::FetchResult, SubFetchFailure>,
-)> {
+    kind: RefreshKind,
+) -> SubscriptionResults {
     let sub_futures: Vec<_> = urls
         .iter()
         .map(|sub| {
             let sub = sub.clone();
-            let client = state.external_client.clone();
+            let state = state.clone();
             let local = is_local_subscription(&sub);
             let local_content = store
                 .subs
@@ -951,12 +958,23 @@ async fn fetch_subscriptions_with_diagnoser(
                         }),
                     }
                 } else {
-                    let target = crate::services::subscription::subscription_log_target(&sub);
-                    info!(target = %target, "Fetching subscription");
-                    fetch_remote_subscription(&sub, &client, diagnoser).await
+                    if kind == RefreshKind::Standard {
+                        let target = super::subscription::subscription_log_target(&sub);
+                        info!(target = %target, "Fetching subscription");
+                    } else if super::sub_schedule::eligible_pid(&state, std::time::Instant::now())
+                        .await
+                        .is_none()
+                    {
+                        // A stop during an earlier batch must not send queued requests directly.
+                        return None;
+                    }
+                    fetch_remote_subscription(&sub, &state.external_client, diagnoser).await
                 };
 
-                match result {
+                if kind == RefreshKind::Scheduled {
+                    return Some((sub, result));
+                }
+                match &result {
                     Ok(fetch_result) => {
                         let valid_count = fetch_result.node_names.len();
                         let total_count = fetch_result.total_count;
@@ -978,15 +996,13 @@ async fn fetch_subscriptions_with_diagnoser(
                                 "Subscription fetched successfully"
                             );
                         }
-
-                        (sub.clone(), Ok(fetch_result))
                     }
                     Err(error) => {
                         let target = crate::services::subscription::subscription_log_target(&sub);
                         warn!(target = %target, error = %error.diagnostic, "Subscription fetch failed, keeping cached nodes");
-                        (sub.clone(), Err(error))
                     }
                 }
+                Some((sub, result))
             }
         })
         .collect();
@@ -994,6 +1010,7 @@ async fn fetch_subscriptions_with_diagnoser(
     // 限制并发，避免同时发起过多请求。
     stream::iter(sub_futures)
         .buffer_unordered(MAX_CONCURRENT_SUBS)
+        .filter_map(std::future::ready)
         .collect()
         .await
 }
@@ -1013,7 +1030,7 @@ async fn fetch_subscriptions(
         state.http_client.clone(),
         timings,
     );
-    fetch_subscriptions_with_diagnoser(urls, store, state, diagnoser).await
+    fetch_subscriptions_with_diagnoser(urls, store, state, diagnoser, RefreshKind::Standard).await
 }
 
 pub(crate) struct FetchedSubscriptionNodes {
@@ -1031,9 +1048,14 @@ pub(crate) async fn fetch_subscription_nodes(
     let config = state.config.read().await.clone();
     let core_running = sing_box_is_running(state).await;
     let diagnoser = refresh_diagnoser_for(&config, state, core_running);
-    let mut results =
-        fetch_subscriptions_with_diagnoser(&[url.to_string()], &empty_store, state, diagnoser)
-            .await;
+    let mut results = fetch_subscriptions_with_diagnoser(
+        &[url.to_string()],
+        &empty_store,
+        state,
+        diagnoser,
+        RefreshKind::Standard,
+    )
+    .await;
     let (_, result) = results.pop().ok_or_else(|| {
         SubFetchFailure::new(
             crate::models::SubFailureKind::Local,
@@ -1233,7 +1255,7 @@ pub(crate) fn subscription_requests_use_proxy(config: &Config, core_running: boo
                 && config.tun_process.mode == ProcessListMode::Blacklist))
 }
 
-fn refresh_diagnoser_for(
+pub(super) fn refresh_diagnoser_for(
     config: &Config,
     state: &Arc<AppState>,
     core_running: bool,
@@ -1253,11 +1275,7 @@ pub(crate) async fn prepare_subscription_store_with_diagnoser(
     epoch: u64,
 ) -> AppResult<PreparedSubscriptions> {
     migrate_legacy_subscription_nodes(config).await?;
-    let mut store = load_sub_nodes().await;
-    let store_before = store.clone();
-    // 订阅被删掉时，它的节点也要跟着走——这一步不需要联网。
-    store.retain_urls(&config.subs);
-
+    let store = load_sub_nodes().await;
     let to_fetch = policy.urls_to_fetch(&store, &config.subs);
     if to_fetch.is_empty() {
         info!(
@@ -1265,6 +1283,42 @@ pub(crate) async fn prepare_subscription_store_with_diagnoser(
             "Using cached subscription nodes, not fetching"
         );
     }
+
+    let results = super::routing::cancellable(state, epoch, async {
+        Ok(fetch_subscriptions_with_diagnoser(
+            &to_fetch,
+            &store,
+            state,
+            diagnoser,
+            RefreshKind::Standard,
+        )
+        .await)
+    })
+    .await?;
+    Ok(merge_subscription_results(config, state, store, results, RefreshKind::Standard).await)
+}
+
+fn server_counts(nodes: &[StoredNode]) -> HashMap<serde_json::Value, usize> {
+    let mut counts = HashMap::new();
+    for node in nodes {
+        let mut server = node.outbound.clone();
+        if let Some(fields) = server.as_object_mut() {
+            fields.remove("tag");
+        }
+        *counts.entry(server).or_default() += 1;
+    }
+    counts
+}
+
+pub(super) async fn merge_subscription_results(
+    config: &Config,
+    state: &Arc<AppState>,
+    store_before: SubNodeStore,
+    results: SubscriptionResults,
+    kind: RefreshKind,
+) -> PreparedSubscriptions {
+    let mut store = store_before.clone();
+    store.retain_urls(&config.subs);
 
     // 本轮节点列表是否完整——决定分享端口账本能不能回收失效条目。
     //
@@ -1277,10 +1331,6 @@ pub(crate) async fn prepare_subscription_store_with_diagnoser(
     let mut fetch_errors: std::collections::HashMap<String, Option<String>> = Default::default();
     let mut failures = Vec::new();
 
-    let results = super::routing::cancellable(state, epoch, async {
-        Ok(fetch_subscriptions_with_diagnoser(&to_fetch, &store, state, diagnoser).await)
-    })
-    .await?;
     for (url, result) in results {
         match result {
             Ok(fetch_result) => {
@@ -1321,19 +1371,28 @@ pub(crate) async fn prepare_subscription_store_with_diagnoser(
                 if has_skipped_nodes {
                     node_list_is_complete = false;
                 }
+                if kind == RefreshKind::Scheduled {
+                    if let Some(previous) = store.subs.get_mut(&url) {
+                        // Providers often change quota notices in tags on every request.
+                        if previous.nodes == nodes
+                            || (previous.nodes.len() == nodes.len()
+                                && server_counts(&previous.nodes) == server_counts(&nodes))
+                        {
+                            previous.fetched_at = Some(now_rfc3339());
+                            previous.stale = false;
+                            previous.failure = None;
+                            previous.last_error = None;
+                            fetch_errors.insert(url, previous.parse_warning.clone());
+                            continue;
+                        }
+                    }
+                }
                 fetch_errors.insert(url.clone(), parse_warning);
-
                 store.record_success(&url, nodes, Some(now_rfc3339()));
-                store
-                    .subs
-                    .get_mut(&url)
-                    .expect("successful subscription")
-                    .parse_details = details;
-                store
-                    .subs
-                    .get_mut(&url)
-                    .expect("successful subscription")
-                    .parse_warning = fetch_errors.get(&url).cloned().flatten();
+                if let Some(entry) = store.subs.get_mut(&url) {
+                    entry.parse_details = details;
+                    entry.parse_warning = fetch_errors.get(&url).cloned().flatten();
+                }
             }
             Err(error) => {
                 // 关键：不动已有节点。链接失效不该让用户失去已经拿到的节点。
@@ -1380,12 +1439,12 @@ pub(crate) async fn prepare_subscription_store_with_diagnoser(
     outcome.nodes_changed = nodes_changed;
     outcome.failures = failures;
 
-    Ok(PreparedSubscriptions {
+    PreparedSubscriptions {
         store_before,
         store,
         node_list_is_complete,
         outcome,
-    })
+    }
 }
 
 async fn write_generated_config(
@@ -1626,6 +1685,27 @@ pub(crate) async fn refresh_subscriptions_runtime(
         epoch,
     )
     .await?;
+    apply_subscription_refresh(
+        config,
+        state,
+        was_running,
+        initial_pid,
+        prepared,
+        epoch,
+        RefreshKind::Standard,
+    )
+    .await
+}
+
+pub(super) async fn apply_subscription_refresh(
+    config: &Config,
+    state: &Arc<AppState>,
+    was_running: bool,
+    initial_pid: Option<u32>,
+    prepared: PreparedSubscriptions,
+    epoch: u64,
+    kind: RefreshKind,
+) -> AppResult<SubscriptionRefreshOutcome> {
     let selection_lost =
         selection_lost_after_refresh(config, &prepared.store_before, &prepared.store).await;
     let current_pid = if was_running {
@@ -1639,6 +1719,16 @@ pub(crate) async fn refresh_subscriptions_runtime(
         initial_pid,
         current_pid,
     );
+
+    if kind == RefreshKind::Scheduled {
+        super::routing::check_current(state, epoch)?;
+        if !core_undisturbed
+            || super::sub_schedule::eligible_pid(state, std::time::Instant::now()).await
+                != initial_pid
+        {
+            return Err(AppError::message("Scheduled refresh no longer applicable"));
+        }
+    }
 
     if refresh_can_leave_runtime_untouched(prepared.outcome.nodes_changed, core_undisturbed) {
         if prepared.store != prepared.store_before {
@@ -1706,12 +1796,7 @@ pub(crate) async fn refresh_subscriptions_runtime(
 }
 
 fn now_rfc3339() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("@{secs}")
+    format!("@{}", super::sub_nodes::unix_seconds())
 }
 
 fn collect_manual_outbounds(config: &Config) -> (Vec<serde_json::Value>, Vec<String>) {
@@ -3349,6 +3434,18 @@ mod tests {
         assert_eq!(
             config_cache_fingerprint(&first).unwrap(),
             config_cache_fingerprint(&second).unwrap()
+        );
+    }
+
+    #[test]
+    fn config_cache_fingerprint_ignores_subscription_schedule() {
+        let enabled = Config {
+            sub_update_hours: Some(24),
+            ..Default::default()
+        };
+        assert_eq!(
+            config_cache_fingerprint(&Config::default()).unwrap(),
+            config_cache_fingerprint(&enabled).unwrap()
         );
     }
 

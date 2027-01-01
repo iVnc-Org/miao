@@ -13,8 +13,73 @@ import {
 } from 'lucide-react'
 import { Button, SectionCard } from './ui.jsx'
 import { SubscriptionModal } from './modals.jsx'
-import { classNames, maskSubscription, subFailureText } from '../utils.js'
+import { classNames, maskSubscription, selectionLostText, subFailureText } from '../utils.js'
 import { useI18n } from '../i18n.jsx'
+
+const UPDATE_HOURS = [6, 12, 24, 72, 168]
+
+function intervalLabel(hours, t) {
+  if (hours === 1) return t('subs.everyHour')
+  if (hours === 72 || hours === 168) return t('subs.everyDays', { count: hours / 24 })
+  return t('subs.everyHours', { count: hours })
+}
+
+function relativeTime(seconds, locale, t, future = false) {
+  if (seconds < 60) return t(future ? 'subs.soon' : 'subs.justNow')
+  const [unit, size] = seconds >= 86400 ? ['day', 86400]
+    : seconds >= 3600 ? ['hour', 3600] : ['minute', 60]
+  const value = future ? Math.round(seconds / size) : -Math.floor(seconds / size)
+  const text = new Intl.RelativeTimeFormat(locale).format(value, unit)
+  return locale === 'zh' ? text.replace(/(\d+)/, '$1 ') : text
+}
+
+function ScheduleRow({ subUpdate, running, busy, onChange }) {
+  const { t, locale } = useI18n()
+  const { hours, last, next_secs: next } = subUpdate || {}
+  const choices = hours && !UPDATE_HOURS.includes(hours) ? [...UPDATE_HOURS, hours] : UPDATE_HOURS
+  const status = []
+  if (last) {
+    const age = relativeTime(last.ago_secs, locale, t)
+    status.push(t(`subs.result.${last.result}`, { age }) + selectionLostText(last.selection_lost, t))
+  }
+  if (!running) status.push(t('subs.scheduleStopped'))
+  else if (next != null) status.push(t('subs.scheduleNext', { when: relativeTime(next, locale, t, true) }))
+
+  return (
+    <div className="auto-switch-row">
+      <div className="subscription-schedule">
+        <label className="field checkbox-field auto-switch-control">
+          <input
+            type="checkbox"
+            role="switch"
+            checked={Boolean(hours)}
+            disabled={busy}
+            aria-label={t('subs.scheduleAria')}
+            aria-describedby="subscription-schedule-help"
+            onChange={(event) => onChange(event.target.checked ? 24 : null)}
+          />
+          <span>{t('subs.schedule')}</span>
+        </label>
+        {hours > 0 && (
+          <div className="field">
+            <select
+              value={hours}
+              disabled={busy}
+              aria-label={t('subs.scheduleInterval')}
+              onChange={(event) => onChange(Number(event.target.value))}
+            >
+              {choices.map((value) => (
+                <option key={value} value={value}>{intervalLabel(value, t)}</option>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
+      <p className="auto-switch-help" id="subscription-schedule-help">{t('subs.scheduleHelp')}</p>
+      {hours > 0 && <p className="auto-switch-help" role="status">{status.join(' · ')}</p>}
+    </div>
+  )
+}
 
 function subscriptionStatus(sub, t) {
   if (sub.error) {
@@ -65,8 +130,15 @@ function formatDetail(detail, t) {
   return detail
 }
 
-const SubRow = memo(function SubRow({ sub, disabled, onDelete, onStartReplace, t }) {
+const SubRow = memo(function SubRow({ sub, disabled, onDelete, onStartReplace }) {
+  const { t, locale } = useI18n()
   const status = subscriptionStatus(sub, t)
+  if (!sub.local && sub.updated_secs != null) {
+    const age = relativeTime(sub.updated_secs, locale, t)
+    const summary = sub.state === 'expired' || sub.error
+      ? status.text : t(sub.node_count === 1 ? 'subs.oneNode' : 'subs.nodeCount', { count: sub.node_count })
+    status.text = `${summary} · ${t('subs.updatedAgo', { age })}`
+  }
   const StatusIcon = status.icon
   const title = sub.name || (sub.local ? t('subs.localName') : maskSubscription(sub.url))
 
@@ -119,12 +191,17 @@ export function SubsCard({
   onReplaceSub,
   onRefreshSubs,
   isInitializing,
+  running,
+  subUpdate,
+  scheduleBusy,
+  onScheduleChange,
 }) {
   const { t } = useI18n()
   const [addModalOpen, setAddModalOpen] = useState(false)
   const [replacingUrl, setReplacingUrl] = useState('')
   const [replacementUrl, setReplacementUrl] = useState('')
   const busy = isInitializing || Boolean(loadingAction)
+  const hasLinks = subs.some((sub) => !sub.local && !sub.url.startsWith('content://'))
 
   const startReplacement = (url) => {
     setReplacingUrl(url)
@@ -144,6 +221,7 @@ export function SubsCard({
 
   return (
     <SectionCard
+      className={hasLinks ? 'scheduled-subs-card' : undefined}
       bodyClassName="panel-body-tight"
       header={
         <div className="section-header">
@@ -185,7 +263,6 @@ export function SubsCard({
                 disabled={busy}
                 onDelete={onDeleteSub}
                 onStartReplace={startReplacement}
-                t={t}
               />
               {replacingUrl === sub.url && (
                 <div className="subscription-replace-row">
@@ -226,6 +303,14 @@ export function SubsCard({
             </div>
           ))}
       </div>
+      {hasLinks && (
+        <ScheduleRow
+          subUpdate={subUpdate}
+          running={running}
+          busy={busy || scheduleBusy}
+          onChange={onScheduleChange}
+        />
+      )}
       {addModalOpen && (
         <SubscriptionModal
           open

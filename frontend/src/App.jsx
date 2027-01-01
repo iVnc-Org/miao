@@ -242,7 +242,7 @@ export default function App() {
 
   useEffect(() => {
     fetchPoolEndpoints(status.mode)
-  }, [status.mode, status.running, fetchPoolEndpoints])
+  }, [status.mode, status.running, status.pid, fetchPoolEndpoints])
 
   // 清理 WebSocket 连接
   useEffect(() => {
@@ -544,6 +544,18 @@ export default function App() {
       showToast(error.message, 'error')
     }
   }, [apiCall, fetchSubs, refreshProxyViews, showToast, t])
+
+  const handleSubSchedule = useCallback(async (hours) => {
+    try {
+      await apiCall('subs/schedule', {
+        method: 'PUT',
+        body: JSON.stringify({ hours }),
+      }, 'subSchedule')
+      await fetchStatus()
+    } catch {
+      showToast(t('subs.scheduleSaveFailed'), 'error')
+    }
+  }, [apiCall, fetchStatus, showToast, t])
 
   const handleSaveNode = useCallback(async () => {
     const isSimpleProxy = nodeType === 'socks' || nodeType === 'http'
@@ -878,6 +890,10 @@ export default function App() {
               onReplaceSub={handleReplaceSubscription}
               onRefreshSubs={handleRefreshSubscriptions}
               isInitializing={status.initializing}
+              running={status.running}
+              subUpdate={status.sub_update}
+              scheduleBusy={upgrading || vps.jobs.some((job) => job.active)}
+              onScheduleChange={handleSubSchedule}
             />
 
             <ProcessProxyCard

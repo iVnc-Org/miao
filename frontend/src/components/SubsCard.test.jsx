@@ -1,7 +1,7 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { SubsCard } from './SubsCard.jsx'
-import { translate } from '../i18n.jsx'
+import { LOCALE_STORAGE_KEY, PrefsProvider, translate } from '../i18n.jsx'
 import { refreshToast, subFailureText } from '../utils.js'
 
 describe('SubsCard', () => {
@@ -28,10 +28,73 @@ describe('SubsCard', () => {
     expect(screen.getByText('12 个节点 · 使用本地内容')).toBeInTheDocument()
     expect(screen.queryByText('content://private-digest')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('替换订阅链接')).not.toBeInTheDocument()
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument()
 
     const refresh = screen.getByRole('button', { name: '刷新' })
     const add = screen.getByRole('button', { name: '添加订阅' })
     expect(refresh.compareDocumentPosition(add) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('shows node age while off and sends hours or null from labelled controls', () => {
+    const subs = [{ url: 'https://example.org/sub', state: 'cached', node_count: 12, updated_secs: 3 * 86400 }]
+    const onScheduleChange = vi.fn()
+    const props = { subs, onScheduleChange, running: true }
+    const { rerender } = render(<SubsCard {...props} subUpdate={{ hours: null }} />)
+    expect(screen.getByText('12 个节点 · 3 天前更新')).toBeInTheDocument()
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    const toggle = screen.getByRole('switch', { name: '自动更新订阅' })
+    expect(toggle).not.toBeChecked()
+    expect(toggle).toHaveAccessibleDescription(/服务器有变化时代理会重启/)
+    fireEvent.click(toggle)
+    expect(onScheduleChange).toHaveBeenCalledWith(24)
+
+    const subUpdate = { hours: 37, last: null, next_secs: 3600 }
+    rerender(<SubsCard {...props} subUpdate={subUpdate} />)
+    expect(toggle).toBeChecked()
+    const interval = screen.getByRole('combobox', { name: '自动更新间隔' })
+    expect(interval).toHaveDisplayValue('每 37 小时')
+    expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual([
+      '每 6 小时', '每 12 小时', '每 24 小时', '每 3 天', '每 7 天', '每 37 小时',
+    ])
+    expect(screen.getByRole('status')).toHaveTextContent('1 小时后再次更新')
+    fireEvent.change(interval, { target: { value: '72' } })
+    expect(onScheduleChange).toHaveBeenLastCalledWith(72)
+    fireEvent.click(toggle)
+    expect(onScheduleChange).toHaveBeenLastCalledWith(null)
+    rerender(<SubsCard {...props} subUpdate={subUpdate} loadingAction="refreshSubs" />)
+    expect(toggle).toBeDisabled()
+    expect(interval).toBeDisabled()
+  })
+
+  it('shows the latest scheduled outcome, selection loss and paused state on subsequent polls', () => {
+    const subs = [{ url: 'https://example.org/sub', state: 'ok', node_count: 9, updated_secs: 1 }]
+    const last = { result: 'updated', ago_secs: 30, selection_lost: { previous: 'old', current: 'new' } }
+    const { rerender } = render(<SubsCard subs={subs} running subUpdate={{ hours: 24, last, next_secs: 86400 }} />)
+    expect(screen.getByText('9 个节点 · 刚刚更新')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('已更新节点（刚刚）')
+    expect(screen.getByRole('status')).toHaveTextContent('之前选择的节点「old」已不在订阅中，现在使用「new」')
+    expect(screen.getByRole('status')).toHaveTextContent('1 天后再次更新')
+    rerender(<SubsCard subs={subs} running={false} subUpdate={{
+      hours: 24, last: { result: 'unchanged', ago_secs: 7200 }, next_secs: null,
+    }} />)
+    expect(screen.getByRole('status')).toHaveTextContent('节点无变化（2 小时前） · 代理停止时不更新')
+  })
+
+  it('shows the failure, age of retained nodes and retry in English', () => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, 'en')
+    const subs = [{
+      url: 'https://example.com/sub', state: 'expired', node_count: 5, updated_secs: 86400,
+      failure: { kind: 'node_dead', node: 'A' },
+    }]
+    render(<PrefsProvider><SubsCard subs={subs} running subUpdate={{
+      hours: 6, last: { result: 'failed', ago_secs: 60 }, next_secs: 540,
+    }} /></PrefsProvider>)
+    expect(screen.getByText('Auto-update')).toBeVisible()
+    expect(screen.getByRole('switch', { name: 'Auto-update subscriptions' })).toBeChecked()
+    expect(screen.getByRole('combobox')).toHaveDisplayValue('Every 6 hours')
+    expect(screen.getByText(/stop the proxy before refreshing/)).toHaveTextContent('still using 5 nodes · updated 1 day ago')
+    expect(screen.getByRole('status')).toHaveTextContent('Update failed 1 minute ago · Next update in 9 minutes')
   })
   it('shows genuine parsing failures as warnings while retaining successful nodes', () => {
     render(<SubsCard

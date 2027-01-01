@@ -304,6 +304,22 @@ pub struct Config {
     pub share: PoolConfig,
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_switch: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_sub_update_hours",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sub_update_hours: Option<u32>,
+}
+
+pub const MAX_SUB_UPDATE_HOURS: u32 = 720;
+
+fn deserialize_sub_update_hours<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    Ok(Option::<u32>::deserialize(deserializer)?
+        .filter(|hours| *hours > 0)
+        .map(|hours| hours.min(MAX_SUB_UPDATE_HOURS)))
 }
 
 fn is_false(value: &bool) -> bool {
@@ -317,6 +333,24 @@ pub const DEFAULT_SOCKS_PORT: u16 = 1080;
 #[cfg(test)]
 mod tests {
     use super::{Config, PoolConfig, ProcessListMode, ProcessMatch, ProcessProxyConfig, ProxyMode};
+
+    #[test]
+    fn subscription_updates_are_opt_in_and_bounded() {
+        let defaults = serde_yaml::to_string(&Config::default()).unwrap();
+        assert!(!defaults.contains("sub_update_hours"));
+        for yaml in ["{}", "sub_update_hours: 0", "sub_update_hours: null"] {
+            let config: Config = serde_yaml::from_str(yaml).unwrap();
+            assert_eq!(config.sub_update_hours, None);
+            assert_eq!(serde_yaml::to_string(&config).unwrap(), defaults);
+        }
+        for (raw, hours) in [(1, 1), (37, 37), (720, 720), (u32::MAX, 720)] {
+            let config: Config = serde_yaml::from_str(&format!("sub_update_hours: {raw}")).unwrap();
+            assert_eq!(config.sub_update_hours, Some(hours));
+            assert!(serde_yaml::to_string(&config)
+                .unwrap()
+                .contains(&format!("sub_update_hours: {hours}")));
+        }
+    }
 
     #[test]
     fn tun_routing_is_backward_compatible_and_validates_trusted_interfaces() {

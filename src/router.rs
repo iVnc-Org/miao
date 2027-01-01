@@ -14,7 +14,9 @@ use crate::handlers::{
     },
     share::{get_share, get_share_endpoints, set_share, test_share_endpoint},
     static_assets::{serve_favicon, serve_index},
-    subs::{add_sub, add_sub_content, delete_sub, get_subs, refresh_subs, replace_sub},
+    subs::{
+        add_sub, add_sub_content, delete_sub, get_subs, refresh_subs, replace_sub, set_sub_schedule,
+    },
     tun_process::{get_tun_process, set_tun_process},
     version::{get_version, upgrade},
 };
@@ -81,6 +83,7 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/subs", put(replace_sub))
         .route("/api/subs", delete(delete_sub))
         .route("/api/subs/refresh", post(refresh_subs))
+        .route("/api/subs/schedule", put(set_sub_schedule))
         .route("/api/nodes", get(get_nodes))
         .route("/api/nodes", post(add_node))
         .route("/api/nodes", put(update_node))
@@ -154,6 +157,75 @@ mod tests {
         models::Config,
         test_support::{empty_request, json_request, response_json, response_text, test_app},
     };
+
+    #[tokio::test]
+    async fn subscription_schedule_validates_persists_and_leaves_the_runtime_alone() {
+        use std::sync::atomic::Ordering;
+        let state = crate::test_support::app_state(Config {
+            auto_switch: true,
+            subs: vec!["https://example.com/sub".into()],
+            ..Default::default()
+        });
+        let app = crate::test_support::authenticated_router(state.clone()).await;
+        let path = "/api/subs/schedule";
+        let initial = response_json(
+            app.clone()
+                .oneshot(empty_request("GET", "/api/status"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            initial["data"]["sub_update"],
+            json!({"hours":null, "next_secs":null, "last":null})
+        );
+        for invalid in [
+            json!({}),
+            json!(null),
+            json!({"hours":0}),
+            json!({"hours":721}),
+            json!({"hours":-1}),
+            json!({"hours":2.5}),
+            json!({"hours":"24"}),
+            json!({"hours":true}),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(json_request("PUT", path, invalid))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(state.config.read().await.sub_update_hours, None);
+        for hours in [Some(1), Some(720), Some(24), None] {
+            let response = app
+                .clone()
+                .oneshot(json_request("PUT", path, json!({"hours": hours})))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let status = response_json(
+                app.clone()
+                    .oneshot(empty_request("GET", "/api/status"))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                status["data"]["sub_update"],
+                json!({"hours":hours, "next_secs":null, "last":null})
+            );
+            let yaml = tokio::fs::read_to_string(&state.config_path).await.unwrap();
+            assert_eq!(yaml.contains("sub_update_hours:"), hours.is_some());
+            let saved: Config = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(saved.sub_update_hours, hours);
+            assert!(saved.auto_switch);
+            assert_eq!(state.runtime_epoch.load(Ordering::SeqCst), 0);
+            assert!(!state.startup_cancelled.load(Ordering::SeqCst));
+            assert!(state.sing_process.lock().await.is_none());
+        }
+        let _ = tokio::fs::remove_file(&state.config_path).await;
+    }
 
     #[tokio::test]
     async fn auto_switch_route_saves_and_is_reported_in_status() {

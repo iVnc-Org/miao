@@ -27,6 +27,15 @@ pub struct DelayQuery {
     url: Option<String>,
 }
 
+impl DelayQuery {
+    fn test_url(&self) -> &str {
+        self.url
+            .as_deref()
+            .filter(|url| url.starts_with("https://"))
+            .unwrap_or("https://www.gstatic.com/generate_204")
+    }
+}
+
 fn clash_error(status: StatusCode, message: impl Into<String>) -> Response<Body> {
     Response::builder()
         .status(status)
@@ -119,14 +128,11 @@ pub async fn test_proxy_delay(
     Query(query): Query<DelayQuery>,
 ) -> Response<Body> {
     let timeout = query.timeout.unwrap_or(3000);
-    let url = query
-        .url
-        .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_string());
     let path = format!(
         "/proxies/{}/delay?timeout={}&url={}",
         urlencoding::encode(&name),
         timeout,
-        urlencoding::encode(&url)
+        urlencoding::encode(query.test_url())
     );
     clash_request(state, Method::GET, &path, None).await
 }
@@ -217,6 +223,21 @@ async fn proxy_traffic_ws(client_socket: WebSocket, upstream_url: &str) {
 mod tests {
     use super::selected_proxy_name;
     use serde_json::json;
+
+    #[test]
+    fn delay_tests_only_forward_https_targets() {
+        for url in [
+            None,
+            Some("http://example.org"),
+            Some("https://example.org"),
+        ] {
+            let query = super::DelayQuery {
+                timeout: None,
+                url: url.map(String::from),
+            };
+            assert!(query.test_url().starts_with("https://"));
+        }
+    }
 
     #[tokio::test]
     async fn password_reset_closes_an_existing_real_websocket() {

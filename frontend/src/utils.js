@@ -68,6 +68,13 @@ function sameFailure(failures) {
     : null
 }
 
+export function selectionLostText(selection, t) {
+  return selection ? t('subs.selectionLost', {
+    previous: shortenForeignText(selection.previous),
+    current: shortenForeignText(selection.current),
+  }) : ''
+}
+
 export function refreshToast(data, t, retainedNodes = 0) {
   const failures = Array.isArray(data?.failed) ? data.failed : []
   let message
@@ -82,12 +89,7 @@ export function refreshToast(data, t, retainedNodes = 0) {
     if (shared) message += `${t('subs.sharedFailureSeparator')}${subFailureText(shared, t)}`
   }
   if (failures.length > 0 && retainedNodes > 0) message += t('subs.refreshRetainedSuffix')
-  if (data?.selection_lost) {
-    message += t('subs.selectionLost', {
-      previous: shortenForeignText(data.selection_lost.previous),
-      current: shortenForeignText(data.selection_lost.current),
-    })
-  }
+  message += selectionLostText(data?.selection_lost, t)
   return {
     message,
     tone: failures.length === 0 ? 'success' : retainedNodes > 0 ? 'info' : 'error',
