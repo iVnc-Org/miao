@@ -1013,6 +1013,7 @@ async fn upgrade_binary(state: &Arc<AppState>, run: &UpgradeRun) -> AppResult<St
     );
 
     stage(state, "Stopping sing-box")?;
+    let restart_epoch = state.runtime_epoch.load(Ordering::SeqCst);
     if let Err(error) = stop_sing_internal(state).await {
         let _ = fs::rename(&backup_path, &current_exe);
         return Err(AppError::context(
@@ -1022,7 +1023,7 @@ async fn upgrade_binary(state: &Arc<AppState>, run: &UpgradeRun) -> AppResult<St
     }
     if let Err(e) = stage(state, "Restarting") {
         let _ = fs::rename(&backup_path, &current_exe);
-        let _ = start_sing_internal(state).await;
+        let _ = start_sing_internal(state, restart_epoch).await;
         return Err(e);
     }
     let new_version = latest;

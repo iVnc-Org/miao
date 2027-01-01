@@ -341,3 +341,112 @@ it.each(['zh', 'en'])('keeps the backend detail in translated step errors in %s'
   ), 'error')
   expect(screen.getByRole('switch')).toBeEnabled()
 })
+
+it.each(['global', 'process', 'pool'])('explains a hung core in %s mode without announcing the clock', (mode) => {
+  const card = (seconds) => <StatusCard {...props} status={{
+    ...props.status, running: true, mode, core_unresponsive_secs: seconds,
+    recovery: { state: 'idle', exits: 1, last_exit_secs: 42 },
+  }} />
+  const { rerender } = render(card(34))
+  const alert = screen.getByRole('alert')
+  expect(alert).toHaveTextContent('sing-box 还在运行，但已经 34 秒没有响应')
+  expect(alert).toHaveTextContent(mode === 'pool'
+    ? '代理池暂时不能用，本机网络不受影响。自动或手动重启后通常会恢复。'
+    : '整台机器可能都无法上网。自动或手动重启后通常会恢复，连接会短暂中断。')
+  expect(screen.getByText('34 秒')).toHaveAttribute('aria-hidden', 'true')
+  expect(screen.getByRole('button', { name: '重启 sing-box' })).toBeEnabled()
+  expect(screen.queryByText(/已自动配置|已自动恢复/)).not.toBeInTheDocument()
+  rerender(card(127))
+  expect(screen.getByRole('alert')).toBe(alert)
+  expect(screen.getByText('2 分钟')).toHaveAttribute('aria-hidden', 'true')
+})
+
+it.each(['zh', 'en'])('explains automatic restart, wait, limit and recovery in %s without announcing clock ticks', (locale) => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
+  const zh = locale === 'zh'
+  const button = { name: zh ? '重启 sing-box' : 'Restart sing-box' }
+  const card = (restart, status) => (
+    <PrefsProvider><StatusCard {...props} status={{
+      ...props.status, running: true, core_restart: restart, ...status,
+    }} /></PrefsProvider>
+  )
+  const hung = { core_unresponsive_secs: 34 }
+  const { container, rerender } = render(card({ state: 'restarting' }, hung))
+  const alert = screen.getByRole('alert')
+  expect(alert).toHaveTextContent(zh ? 'sing-box 没有响应，正在自动重启。'
+    : 'sing-box is not responding. Miao is restarting it automatically.')
+  expect(screen.queryByRole('button', button)).toBeNull()
+  rerender(card({ state: 'restarting' }, { running: false, runtime: { phase: 'starting' } }))
+  expect(screen.getByRole('alert')).toBe(alert)
+  expect(container.querySelector('.status-pill-icon')).toHaveClass('unresponsive')
+  expect(container.querySelector('.status-title')).toHaveTextContent(zh ? 'sing-box 没有响应' : 'sing-box is not responding')
+  expect(screen.queryByRole('status')).toBeNull()
+
+  rerender(card({ state: 'waiting', next_attempt_secs: 201 }, hung))
+  expect(alert).toHaveTextContent(zh ? '约 4 分钟后自动重启' : 'automatically in about 4 min')
+  expect(screen.getByText(zh ? '在约 4 分钟后' : 'in about 4 min')).toHaveAttribute('aria-hidden', 'true')
+  expect(screen.getByRole('button', button)).toBeEnabled()
+  rerender(card({ state: 'waiting', next_attempt_secs: 27 }, hung))
+  expect(screen.getByText(zh ? '在约 27 秒后' : 'in about 27 s')).toHaveAttribute('aria-hidden', 'true')
+  rerender(card({ state: 'limited' }, hung))
+  expect(alert).toHaveTextContent(zh ? '1 小时内已自动重启 3 次，仍会失去响应，暂不再自动重启。'
+    : '3 automatic restarts in the past hour. Automatic restarts are paused.')
+  expect(alert).toHaveTextContent(zh ? '整台机器可能都无法上网' : 'This device may have lost internet access')
+  expect(screen.getByRole('button', button)).toBeEnabled()
+
+  const recovered = (count, seconds) => card({ state: 'recovered', count, last_restart_secs: seconds }, { mode: 'pool' })
+  rerender(recovered(1, 120))
+  expect(screen.queryByRole('alert')).toBeNull()
+  const note = screen.getByRole('status')
+  expect(note).toHaveTextContent(zh ? 'sing-box 曾没有响应，已在 2m 0s 前自动重启。'
+    : 'sing-box stopped responding and was restarted automatically 2m 0s ago.')
+  rerender(recovered(1, 123))
+  expect(screen.getByRole('status')).toBe(note)
+  expect(screen.getByText(/2m 3s/)).toHaveAttribute('aria-hidden', 'true')
+  rerender(recovered(2, 5))
+  expect(note).toHaveTextContent(zh ? '已自动重启 2 次，最近一次在 5s 前' : '2 times after it stopped responding, most recently 5s ago')
+  rerender(recovered(2, 86400))
+  expect(screen.queryByRole('status')).toBeNull()
+})
+
+it.each([
+  ['waiting', 'NETWORK_RESOURCES_IN_USE: active'],
+  ['gave_up', 'NETWORK_RESOURCES_IN_USE: active'],
+  ['waiting', 'DNS_PORT_CONFLICT: Address in use'],
+  ['gave_up', 'DNS_PORT_CONFLICT: Address in use'],
+])('replaces %s advice and raw errors for a leftover core with %s', (state, error) => {
+  render(<StatusCard {...props} status={{
+    ...props.status, leftover_core_pid: 12, runtime: { phase: 'failed', error },
+    recovery: { state, last_error: error, next_attempt_secs: 30 },
+  }} />)
+  expect(screen.getByRole('alert')).toHaveTextContent('上次的 sing-box 没有正常退出，仍占用网络，整台机器可能都无法上网。结束它并重新启动后通常会恢复。')
+  expect(screen.getByRole('button', { name: '结束并重新启动' })).toBeEnabled()
+  expect(screen.queryByText(/NETWORK_RESOURCES_IN_USE|DNS_PORT_CONFLICT|立即重试|处理后请点|自动重启|直接连接网络/)).not.toBeInTheDocument()
+})
+
+it('keeps another runtime error visible with a leftover core', () => {
+  const error = 'CORE_EXITED: code 1: bad config'
+  render(<StatusCard {...props} status={{
+    ...props.status, leftover_core_pid: 12, runtime: { phase: 'failed', error },
+  }} />)
+  expect(screen.getByText(error)).toBeInTheDocument()
+})
+
+it('keeps DNS_PORT_CONFLICT visible without a leftover core', () => {
+  const error = 'DNS_PORT_CONFLICT: Address in use'
+  render(<StatusCard {...props} status={{
+    ...props.status, runtime: { phase: 'failed', error },
+  }} />)
+  expect(screen.getByText(error)).toBeInTheDocument()
+})
+
+it('provides both restart actions in English', () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, 'en')
+  const card = (status) => <PrefsProvider><StatusCard {...props} status={{ ...props.status, ...status }} /></PrefsProvider>
+  const { rerender } = render(card({ running: true, mode: 'pool', core_unresponsive_secs: 45 }))
+  expect(screen.getByRole('alert')).toHaveTextContent('has not responded for 45 seconds. The proxy pool is unavailable.')
+  expect(screen.getByRole('button', { name: 'Restart sing-box' })).toBeEnabled()
+  rerender(card({ leftover_core_pid: 42 }))
+  expect(screen.getByRole('alert')).toHaveTextContent('The previous sing-box did not close properly')
+  expect(screen.getByRole('button', { name: 'End and restart' })).toBeEnabled()
+})

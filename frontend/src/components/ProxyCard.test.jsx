@@ -44,6 +44,14 @@ function renderWithHealth(health, overrides = {}) {
   )
 }
 
+it.each([
+  { running: false },
+  { running: true, core_unresponsive_secs: 42 },
+])('greys out the current node for %j', (status) => {
+  render(<ProxyCard {...props} status={{ ...baseStatus, ...status }} />)
+  expect(document.querySelector('.banner-dot')).toHaveClass('inactive')
+})
+
 it('explains a dead node while automatic switching is off', () => {
   renderWithHealth({ auto_switch: false, state: 'down', node: 'node-a', active: 'node-a', elapsed_secs: 45 })
   expect(screen.getByRole('status')).toHaveTextContent('「node-a」没有响应（不到 1 分钟），经代理的网络不可用。请选择其他节点，或开启自动切换。')

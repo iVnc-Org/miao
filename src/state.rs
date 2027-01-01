@@ -21,6 +21,7 @@ pub struct AppState {
     pub sing_process: Mutex<Option<SingBoxProcess>>,
     pub programs: crate::services::programs::Programs,
     pub sing_lifecycle: Mutex<()>,
+    pub restart: Mutex<()>,
     pub sub_status: Mutex<HashMap<String, SubStatus>>,
     pub sub_schedule: StdMutex<crate::services::sub_schedule::Schedule>,
     pub config_warning: Mutex<Option<String>>,
@@ -37,6 +38,8 @@ pub struct AppState {
     pub runtime_epoch: AtomicU64,
     pub runtime_status: StdMutex<crate::services::routing::RuntimeStatus>,
     pub recovery: StdMutex<crate::services::supervisor::RecoveryRuntime>,
+    pub core_watch: StdMutex<crate::services::core_watch::Watch>,
+    pub core_unresponsive: Arc<tokio::sync::Notify>,
     pub vps_progress: tokio::sync::broadcast::Sender<crate::services::vps::Job>,
     pub upgrading: AtomicBool, // 防止并发升级
     pub upgrade_attempt: AtomicU64,
@@ -92,6 +95,9 @@ impl AppState {
         embedded: bool,
     ) -> Result<Self, reqwest::Error> {
         let http_client = reqwest::Client::builder()
+            .redirect(crate::services::core_watch::redirect_policy(
+                crate::services::failover::CONTROLLER_BASE,
+            ))
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
         let external_client = reqwest::Client::builder()
@@ -110,6 +116,7 @@ impl AppState {
             sing_process: Mutex::new(None),
             programs: Default::default(),
             sing_lifecycle: Mutex::new(()),
+            restart: Mutex::new(()),
             sub_status: Mutex::new(HashMap::new()),
             sub_schedule: StdMutex::default(),
             config_warning: Mutex::new(None),
@@ -127,6 +134,8 @@ impl AppState {
             runtime_epoch: AtomicU64::new(0),
             runtime_status: StdMutex::new(crate::services::routing::RuntimeStatus::default()),
             recovery: StdMutex::new(crate::services::supervisor::RecoveryRuntime::default()),
+            core_watch: StdMutex::default(),
+            core_unresponsive: Arc::default(),
             vps_progress: tokio::sync::broadcast::channel(128).0,
             upgrading: AtomicBool::new(false),
             upgrade_attempt: AtomicU64::new(0),

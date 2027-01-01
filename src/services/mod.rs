@@ -1,5 +1,6 @@
 pub mod autostart;
 pub mod config;
+pub mod core_watch;
 pub mod failover;
 pub mod firewall;
 pub mod netfilter;

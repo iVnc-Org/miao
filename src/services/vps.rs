@@ -565,19 +565,36 @@ async fn run_job(
                     let mode = state.config.read().await.mode;
                     let prepared = crate::services::routing::prepare_host(state, mode, epoch).await;
                     let _lock = state.config_update.lock().await;
-                    if prepared.is_ok()
-                        && crate::services::routing::is_current(state, epoch)
+                    let may_record = crate::services::routing::is_current(state, epoch)
                         && !state.shutting_down.load(Ordering::SeqCst)
-                        && crate::services::runtime::wanted_state(state).await.running
-                        && !crate::services::singbox::sing_box_is_running(state).await
-                    {
-                        if let Err(error) =
-                            crate::services::singbox::start_sing_internal(state).await
-                        {
-                            *state.config_warning.lock().await =
-                                Some(format!("VPS node saved; core startup failed: {error}"));
-                            job.events.push("Node saved; main core startup failed, use the service Start action".into());
+                        && !crate::services::singbox::sing_box_is_running(state).await;
+                    let start_error = match prepared {
+                        Err(error) if may_record => {
+                            crate::services::routing::status(
+                                state,
+                                crate::services::routing::RuntimePhase::Failed,
+                                None,
+                                Some(error.to_string()),
+                            );
+                            Some(error)
                         }
+                        Ok(())
+                            if may_record
+                                && crate::services::runtime::wanted_state(state).await.running =>
+                        {
+                            crate::services::singbox::start_sing_internal(state, epoch)
+                                .await
+                                .err()
+                        }
+                        _ => None,
+                    };
+                    if let Some(error) = start_error {
+                        *state.config_warning.lock().await =
+                            Some(format!("VPS node saved; core startup failed: {error}"));
+                        job.events.push(
+                            "Node saved; main core startup failed, use the service Start action"
+                                .into(),
+                        );
                     }
                 }
                 stage(state, job, "verifying_connection").await?;

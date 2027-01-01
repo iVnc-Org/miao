@@ -1,5 +1,5 @@
 import { KeyRound, Languages, LoaderCircle, LogOut, Moon, Sun } from 'lucide-react'
-import { classNames } from '../utils.js'
+import { classNames, serviceState } from '../utils.js'
 import { useI18n } from '../i18n.jsx'
 import { LogoIcon } from './ui.jsx'
 
@@ -49,8 +49,9 @@ export function CommitBadge({ versionInfo }) {
   )
 }
 
-export function TopBar({ status, versionInfo, upgrading, checkingVersion = false, onUpgradeClick, onChangePassword, onSignOut, signingOut = false, passwordRequired = true }) {
+export function TopBar({ status, loadingAction, versionInfo, upgrading, checkingVersion = false, onUpgradeClick, onChangePassword, onSignOut, signingOut = false, passwordRequired = true }) {
   const { t, theme, locale, setTheme, setLocale } = useI18n()
+  const state = serviceState(status, loadingAction)
   const nextTheme = theme === 'dark' ? 'light' : 'dark'
   const nextLocale = locale === 'zh' ? 'en' : 'zh'
   const busy = upgrading || checkingVersion
@@ -107,9 +108,9 @@ export function TopBar({ status, versionInfo, upgrading, checkingVersion = false
             <span>{t('prefs.signOut')}</span>
           </button></>}
         </div>
-        <div className={classNames('run-badge', status.running ? 'running' : 'stopped')}>
+        <div className={classNames('run-badge', state)}>
           <span className="run-dot" />
-          {status.running ? t('status.running') : t('status.stopped')}
+          {t(`status.${state}`)}
         </div>
         <div className="topbar-version">
           <button

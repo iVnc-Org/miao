@@ -1,10 +1,10 @@
-import { API_HEADERS } from '../utils.js'
+import { API_HEADERS, fetchController } from '../utils.js'
 
 // iVnc buffers each response and times out long requests.
 const BATCH_SIZE = 100
 
 async function readBatch(names, signal, onHeader, onResult) {
-  const response = await fetch('/api/delays', {
+  const response = await fetchController('/api/delays', {
     method: 'POST',
     headers: API_HEADERS,
     body: JSON.stringify({ names }),

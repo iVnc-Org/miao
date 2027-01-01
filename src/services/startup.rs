@@ -209,7 +209,7 @@ pub async fn start_from_cache_or_bootstrap(
         ));
     }
     super::routing::check_current(state, epoch)?;
-    start_sing_internal(state).await?;
+    start_sing_internal(state, epoch).await?;
     tracing::info!("sing-box started successfully");
     match super::runtime::record_running_if_current(state, epoch).await {
         Ok(true) => {}
@@ -230,6 +230,7 @@ pub async fn start_from_cache_or_bootstrap(
 }
 
 async fn resume_baseline(state: &Arc<AppState>) -> AppResult<()> {
+    let epoch = state.runtime_epoch.load(Ordering::SeqCst);
     let _lock = state.config_update.lock().await;
     allowed(state)?;
     let config = state.config.read().await.clone();
@@ -248,7 +249,7 @@ async fn resume_baseline(state: &Arc<AppState>) -> AppResult<()> {
             gen_config(&config, state, SubFetchPolicy::CacheOnly).await?;
         }
         allowed(state)?;
-        start_sing_internal(state).await?;
+        start_sing_internal(state, epoch).await?;
         super::proxy::restore_last_proxy(state).await;
         Ok(())
     }
@@ -603,7 +604,7 @@ async fn activate(state: &Arc<AppState>, mode: ProxyMode, tag: Option<&str>) -> 
         if old_running {
             stop_sing_internal(state).await?;
         }
-        super::singbox::start_sing_with_mode(state, candidate.mode).await?;
+        super::singbox::start_sing_with_mode(state, candidate.mode, epoch).await?;
         if let Some(tag) = tag {
             select(state, tag).await?;
             verify_main(&candidate).await?;
@@ -664,7 +665,7 @@ async fn activate(state: &Arc<AppState>, mode: ProxyMode, tag: Option<&str>) -> 
                         && !super::singbox::sing_box_is_running(state).await
                         && !state.shutting_down.load(Ordering::SeqCst) =>
                 {
-                    match start_sing_internal(state).await {
+                    match start_sing_internal(state, epoch).await {
                         Ok(()) => super::proxy::restore_last_proxy(state).await,
                         Err(error) => rollback_errors.push(format!("core restart: {error}")),
                     }

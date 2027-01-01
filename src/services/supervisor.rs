@@ -3,6 +3,8 @@ use std::sync::{atomic::Ordering, Arc};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+use super::core_watch;
+use crate::handlers::service::restart_unresponsive;
 use crate::services::routing::{self, RuntimePhase};
 use crate::state::AppState;
 
@@ -509,10 +511,15 @@ async fn reset_stale_start_phase(state: &Arc<AppState>) {
     }
 }
 
-async fn supervise_tick(state: &Arc<AppState>) {
+async fn supervise_tick(
+    state: &Arc<AppState>,
+    restart: impl AsyncFnOnce(&Arc<AppState>, (u32, Instant), u64),
+) {
     reset_stale_start_phase(state).await;
     let now = Instant::now();
-    let core_running = super::singbox::sing_box_is_running(state).await;
+    let epoch = state.runtime_epoch.load(Ordering::SeqCst);
+    let child = super::singbox::running_child(state).await;
+    let core_running = child.is_some();
     let (config_update, lifecycle, operation_free) = if core_running {
         (None, None, true)
     } else {
@@ -532,18 +539,35 @@ async fn supervise_tick(state: &Arc<AppState>) {
     let observed = observation(state, operation_free, core_running).await;
     drop(lifecycle);
     drop(config_update);
-    let outcome = {
+    let (outcome, recovering) = {
         let mut recovery = state
             .recovery
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        recovery.machine.observe(observed, now)
+        let recovering = recovery.machine.active.is_some();
+        (recovery.machine.observe(observed, now), recovering)
     };
     if outcome.gave_up {
         warn!(attempts = MAX_ATTEMPTS, "sing-box recovery gave up");
     }
     if let Some(start) = outcome.start {
         spawn_attempt(state.clone(), start);
+    } else if let Some((pid, started_at)) = child {
+        if !recovering
+            && core_watch::unresponsive_secs(state, pid, started_at).is_some()
+            && core_watch::lock(state).restarts.due(core_watch::now())
+        {
+            // Keep probing during preparation, but never start crash recovery in the gap.
+            restart(state, (pid, started_at), epoch).await;
+            if super::singbox::running_child(state).await != child {
+                state
+                    .recovery
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .machine
+                    .running_since = None;
+            }
+        }
     }
 }
 
@@ -560,7 +584,7 @@ pub async fn run(state: Arc<AppState>, timings: Timings) {
         if state.shutting_down.load(Ordering::SeqCst) {
             return;
         }
-        supervise_tick(&state).await;
+        supervise_tick(&state, restart_unresponsive).await;
     }
 }
 
@@ -609,6 +633,48 @@ mod tests {
     fn start_due(machine: &mut SupervisorMachine, at: Instant) -> StartAttempt {
         let outcome = machine.observe(observation(), at);
         outcome.start.expect("start attempt must be due")
+    }
+
+    #[tokio::test]
+    async fn failed_preparation_is_recorded_and_recovery_plans_another_attempt() {
+        let _lock = crate::test_support::runtime_dir_lock().lock().await;
+        let state = crate::test_support::app_state(crate::models::Config::default());
+        let epoch = state.runtime_epoch.load(Ordering::SeqCst);
+        let plan = crate::test_support::write_pool_runtime_plan(epoch).await;
+        routing::status_with_epoch(
+            &state,
+            RuntimePhase::Preparing,
+            Some(plan.clone()),
+            None,
+            Some(epoch),
+        );
+        super::super::singbox::fail_preparation_for_test(true);
+        let result = {
+            let _lifecycle = state.sing_lifecycle.lock().await;
+            super::super::singbox::start_locked(&state, crate::models::ProxyMode::Pool, epoch).await
+        };
+        super::super::singbox::fail_preparation_for_test(false);
+
+        assert_eq!(result.unwrap_err().to_string(), "TEST_PREPARATION_FAILED");
+        let runtime = state
+            .runtime_status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        assert_eq!(runtime.phase, RuntimePhase::Failed);
+        assert_eq!(runtime.error.as_deref(), Some("TEST_PREPARATION_FAILED"));
+        assert_eq!(runtime.routing, Some(plan));
+
+        let mut machine = SupervisorMachine::new(timings());
+        let mut failed = observation();
+        failed.phase = runtime.phase;
+        failed.runtime_error = runtime.error;
+        failed.epoch = epoch;
+        let start = Instant::now();
+        machine.observe(failed.clone(), start);
+        assert_eq!(machine.api_state().0, RecoveryState::Waiting);
+        let retry = machine.observe(failed, start + timings().pauses[0]).start;
+        assert_eq!(retry.map(|retry| retry.attempt), Some(1));
     }
 
     #[test]
@@ -862,6 +928,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hung_child_waits_for_crash_recovery_and_failed_replacement_keeps_its_series() {
+        let state = crate::test_support::app_state(crate::models::Config {
+            subs: vec!["https://example.com/sub".into()],
+            ..Default::default()
+        });
+        state.wanted_state.lock().await.state.running = true;
+        crate::test_support::fake_core(&state).await;
+        let child = super::super::singbox::running_child(&state).await;
+        core_watch::tests::simulate_hang(&state, child);
+        note_unexpected_exit(&state, Some(9), "first crash".into());
+        let start = {
+            let mut recovery = state.recovery.lock().unwrap();
+            start_due(
+                &mut recovery.machine,
+                Instant::now() + Duration::from_secs(2),
+            )
+        };
+        supervise_tick(&state, async |_, _, _| {
+            panic!("crash recovery is still active")
+        })
+        .await;
+        state.recovery.lock().unwrap().machine.finish_attempt(
+            start,
+            AttemptOutcome::Success,
+            None,
+            Instant::now(),
+        );
+        supervise_tick(&state, async |state, target, epoch| {
+            assert_eq!(Some(target), child);
+            assert_eq!(epoch, 0);
+            assert!(super::super::singbox::stop_locked(state).await.is_none());
+            routing::status(
+                state,
+                RuntimePhase::Failed,
+                None,
+                Some("start failed".into()),
+            );
+        })
+        .await;
+
+        let before = Instant::now();
+        supervise_tick(&state, async |_, _, _| panic!("no live child")).await;
+        let recovery = state.recovery.lock().unwrap();
+        assert_eq!(recovery.exits, 1);
+        assert_eq!(recovery.machine.state, RecoveryState::Waiting);
+        assert_eq!(recovery.machine.attempts, 1);
+        assert!(recovery.machine.next_at.unwrap() >= before + timings().pauses[1]);
+    }
+
+    #[tokio::test]
     async fn held_config_and_lifecycle_locks_delay_a_new_series_without_losing_it() {
         for hold_config in [true, false] {
             let state = crate::test_support::app_state(crate::models::Config {
@@ -884,7 +1000,7 @@ mod tests {
                 Some(state.sing_lifecycle.lock().await)
             };
 
-            supervise_tick(&state).await;
+            supervise_tick(&state, restart_unresponsive).await;
             assert_eq!(
                 state
                     .recovery
@@ -898,7 +1014,7 @@ mod tests {
 
             drop(lifecycle_guard);
             drop(config_guard);
-            supervise_tick(&state).await;
+            supervise_tick(&state, restart_unresponsive).await;
             assert_eq!(
                 state
                     .recovery

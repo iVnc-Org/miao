@@ -60,6 +60,8 @@ import {
   backendActionMessage,
   refreshToast,
   subFailureText,
+  isLeftoverCoreError,
+  serviceStarting,
 } from './utils.js'
 import { useI18n } from './i18n.jsx'
 
@@ -118,7 +120,7 @@ export default function App() {
     closeAllConnections,
   } = useConnections(status, clashApiBase)
   const { versionInfo, fetchVersion } = useVersion()
-  const { delays, testingNodes, progress, testDelay, testGroupDelays } = useDelays()
+  const { delays, testingNodes, progress, testDelay, testGroupDelays } = useDelays(showToast)
   const { switchProxy, cancelChoice, chooseAfterSetup, choosing, setupMessage, testAll, useFastest } = useProxySelection({
     status, primaryGroup, fetchStatus, testGroupDelays, selectProxy, setNodeInventory, showToast,
   })
@@ -158,16 +160,18 @@ export default function App() {
     return map
   }, [nodeInventory.nodes])
 
+  const restarting = status.core_restart?.state === 'restarting'
+  const unresponsive = restarting || status.core_unresponsive_secs != null
   const cachedPrimaryGroup = useMemo(() => {
     const all = nodeInventory.nodes.map((node) => node.tag)
-    return all.length > 0 ? { all, now: nodeInventory.current } : null
-  }, [nodeInventory])
-  const displayedPrimaryGroup = status.running && primaryGroup ? primaryGroup : cachedPrimaryGroup
-  const displayedPrimaryGroupName = status.running && primaryGroupName ? primaryGroupName : 'proxy'
+    return all.length > 0 ? { all, now: unresponsive ? null : nodeInventory.current } : null
+  }, [nodeInventory, unresponsive])
+  const displayedPrimaryGroup = (status.running || restarting) && primaryGroup ? primaryGroup : cachedPrimaryGroup
+  const displayedPrimaryGroupName = (status.running || restarting) && primaryGroupName ? primaryGroupName : 'proxy'
   const currentNodeMeta = displayedPrimaryGroup?.now
     ? nodeMetaMap.get(displayedPrimaryGroup.now)
     : null
-  const proxyInteractive = status.running && Boolean(primaryGroup)
+  const proxyInteractive = status.running && !unresponsive && Boolean(primaryGroup)
 
   const openConfirm = useCallback((title, message, onConfirm) => {
     setConfirmState({ open: true, title, message, onConfirm })
@@ -222,6 +226,8 @@ export default function App() {
   const needsOnboarding = firstLoadDone
     && !status.initializing
     && !status.running
+    && !restarting
+    && status.leftover_core_pid == null
     && subs.length === 0
     && nodes.length === 0
 
@@ -257,36 +263,33 @@ export default function App() {
 
   // Show warning toast when config has warning
   useEffect(() => {
-    if (status.warning) {
+    if (status.warning && !isLeftoverCoreError(status.leftover_core_pid, status.warning)) {
       showToast(status.warning, 'error')
     }
-  }, [status.warning, showToast])
+  }, [status.warning, status.leftover_core_pid, showToast])
 
   const refreshProxyViews = useCallback(async (started = false) => {
     const tasks = [fetchNodeInventory(), fetchPoolEndpoints(status.mode)]
     if (started) tasks.push(fetchStatus())
-    if (started || status.running) tasks.push(fetchProxies())
+    if (started || status.running) tasks.push(fetchProxies(true))
     await Promise.all(tasks)
   }, [fetchNodeInventory, fetchPoolEndpoints, fetchProxies, fetchStatus, status.mode, status.running])
 
   const performServiceAction = useCallback(async (action) => {
     cancelChoice()
     try {
-      if (action === 'stop') {
-        await apiCall('service/stop', { method: 'POST' }, 'stop')
-        showToast(t('toast.serviceStopped'), 'success')
-      } else {
-        await apiCall('service/start', { method: 'POST' }, 'start')
-        showToast(t('toast.serviceStarted'), 'success')
-      }
-      const nextStatus = await fetchStatus()
-      const tasks = [fetchNodeInventory(), fetchPoolEndpoints(nextStatus?.mode || status.mode)]
-      if (nextStatus?.running) tasks.push(fetchProxies())
-      await Promise.all(tasks)
+      await apiCall(`service/${action}`, { method: 'POST' }, action)
+      const messages = { start: 'toast.serviceStarted', stop: 'toast.serviceStopped', restart: 'toast.serviceRestarted' }
+      showToast(t(messages[action]), 'success')
     } catch (error) {
       if (error.message.includes('START_CANCELLED')) showToast(t('status.startCancelled'), 'info')
       else showToast(error.message, 'error')
+      if (action !== 'restart') return
     }
+    const nextStatus = await fetchStatus()
+    const tasks = [fetchNodeInventory(), fetchPoolEndpoints(nextStatus?.mode || status.mode)]
+    if (nextStatus?.running) tasks.push(fetchProxies(true))
+    await Promise.all(tasks)
   }, [
     cancelChoice,
     status.mode,
@@ -304,15 +307,10 @@ export default function App() {
   }, [performServiceAction])
 
   const handleToggleService = useCallback(async () => {
-    const shouldStop = status.running
-      || loadingAction === 'start'
-      || ['preparing', 'starting'].includes(status.runtime?.phase)
-      || ['waiting', 'starting'].includes(status.recovery?.state)
+    const shouldStop = status.running || serviceStarting(status, loadingAction) || status.recovery?.state === 'waiting'
     await performServiceAction(shouldStop ? 'stop' : 'start')
   }, [
-    status.running,
-    status.runtime?.phase,
-    status.recovery?.state,
+    status,
     loadingAction,
     performServiceAction,
   ])
@@ -327,7 +325,7 @@ export default function App() {
       )
       const nextStatus = await fetchStatus()
       const tasks = [fetchNodeInventory(), fetchPoolEndpoints(nextMode)]
-      if (nextStatus?.running) tasks.push(fetchProxies())
+      if (nextStatus?.running) tasks.push(fetchProxies(true))
       await Promise.all(tasks)
       setModeSetup(null)
       showToast(backendActionMessage(response.message, t('toast.modeSwitched', { mode: t(`mode.${nextMode}`) }), t, true), 'success')
@@ -757,6 +755,7 @@ export default function App() {
   const authBar = (
     <TopBar
       status={status}
+      loadingAction={loadingAction}
       versionInfo={versionInfo}
       upgrading={upgrading}
       checkingVersion={checkingVersion}
@@ -809,6 +808,7 @@ export default function App() {
           loadingAction={loadingAction} 
           onToggleService={handleToggleService} 
           onRetryNow={handleStartService}
+          onRestart={() => performServiceAction('restart')}
           onSetMode={handleSetMode}
           onOpenConnections={() => setShowConnectionsModal(true)}
           autostart={autostart}

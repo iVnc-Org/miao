@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import App from './App.jsx'
 import { AuthActionsContext } from './authActions.js'
+import { AuthGate } from './components/AuthGate.jsx'
 import { PrefsProvider } from './i18n.jsx'
 import { POLL_INTERVAL } from './utils.js'
 
@@ -26,12 +27,12 @@ afterEach(() => {
   window.history.replaceState(null, '', '/')
 })
 
-async function panel({ setup, running = true, members = nodes, pending, phone = false } = {}) {
+async function panel({ setup, running = true, members = nodes, pending, phone = false, hung, saved, auth = false } = {}) {
   vi.useFakeTimers()
   vi.stubGlobal('matchMedia', (query) => ({ matches: phone && query.includes('max-width'), addEventListener() {}, removeEventListener() {} }))
   vi.stubGlobal('WebSocket', class { close() {} })
   const api = {
-    status: { running, mode: 'global', pid: running ? 11 : null },
+    status: { running, mode: 'global', pid: running ? 11 : null, core_unresponsive_secs: hung ? 34 : undefined },
     members,
     writes: [],
     current: 'a',
@@ -47,6 +48,9 @@ async function panel({ setup, running = true, members = nodes, pending, phone = 
     if (pending?.[url]) await pending[url]
     const body = opts.body && JSON.parse(opts.body)
     if (opts.method && opts.method !== 'GET') api.writes.push([opts.method, url, body])
+    if (api.status.core_unresponsive_secs != null && (url.startsWith('/api/clash/') || url === '/api/delays')) {
+      return Response.json({ success: false, message: 'sing-box is not responding' }, { status: 503 })
+    }
     if (url === '/api/delays') {
       if (api.delayError) return new Response(null, { status: 502 })
       return new Response(new ReadableStream({ start(controller) { api.stream = controller } }))
@@ -74,9 +78,10 @@ async function panel({ setup, running = true, members = nodes, pending, phone = 
     }
     if (url === '/api/subs' && api.subsRefresh) await api.subsRefresh
     const data = {
+      '/api/auth/status': { configured: true, authenticated: true, csrf: 'session' },
       '/api/status': api.status,
-      '/api/subs': api.status.running ? [{ url: 'https://example.org/sub', node_count: 3 }] : [],
-      '/api/proxies': { nodes: api.status.running ? nodes.map((tag) => ({ tag })) : [] },
+      '/api/subs': api.status.running || api.configured ? [{ url: 'https://example.org/sub', node_count: 3 }] : [],
+      '/api/proxies': { nodes: api.status.running ? nodes.map((tag) => ({ tag })) : [], current: saved },
       '/api/nodes': [],
       '/api/vps/deployments': [],
       '/api/upgrade': {},
@@ -86,7 +91,8 @@ async function panel({ setup, running = true, members = nodes, pending, phone = 
   }))
 
   await act(async () => {
-    render(<PrefsProvider><AuthActionsContext.Provider value={{}}><App /></AuthActionsContext.Provider></PrefsProvider>)
+    render(<PrefsProvider>{auth ? <AuthGate><App /></AuthGate>
+      : <AuthActionsContext.Provider value={{}}><App /></AuthActionsContext.Provider>}</PrefsProvider>)
   })
   expect(api.writes).toEqual([])
   return api
@@ -117,6 +123,72 @@ it('reads live proxies as soon as status is running without blocking the initial
   expect(tile('a')).toHaveAttribute('aria-disabled', 'false')
   await poll()
   expect(proxyReads()).toBe(2)
+})
+
+it('keeps status and login checks going through a long hang with just one pending proxy read', async () => {
+  const proxies = deferred()
+  const api = await panel({ auth: true, pending: { '/api/clash/proxies': proxies.promise } })
+  const reads = (path) => fetch.mock.calls.filter(([url]) => url === path).length
+  const initial = reads('/api/status')
+  await act(async () => { await vi.advanceTimersByTimeAsync(33000) })
+  api.status.core_unresponsive_secs = 34
+  api.status.core_restart = { state: 'limited' }
+  await act(async () => { await vi.advanceTimersByTimeAsync(42000) })
+  expect(reads('/api/status')).toBe(initial + 75000 / POLL_INTERVAL)
+  expect(reads('/api/auth/status')).toBe(6)
+  expect(reads('/api/clash/proxies')).toBe(1)
+  expect(screen.getByRole('button', { name: '重启 sing-box' })).toBeEnabled()
+  await act(async () => proxies.resolve())
+  await poll()
+  expect(reads('/api/clash/proxies')).toBe(2)
+})
+
+it('keeps the last live node and sends stop during the automatic restart gap', async () => {
+  const api = await panel({ members: ['a', 'live only'] })
+  api.status = { running: false, core_restart: { state: 'restarting' } }
+  await poll()
+  expect(tile('live only')).toBeVisible()
+  expect(tile('a')).toHaveClass('active')
+  expect(tile('a')).toHaveAttribute('aria-disabled', 'true')
+  expect(document.querySelector('.run-badge')).toHaveClass('unresponsive')
+  await act(async () => click('取消启动'))
+  expect(api.writes).toEqual([['POST', '/api/service/stop', undefined]])
+})
+
+it('keeps the live list and selection through timeouts and a hang, then clears them on stop', async () => {
+  const api = await panel({ members: ['a', 'live only'], saved: 'c' })
+  api.configured = true
+  api.proxyError = true
+  await poll()
+  expect(tile('a')).toHaveClass('active')
+  api.status.core_unresponsive_secs = 35
+  await poll()
+  expect(tile('live only')).toBeVisible()
+  expect(tile('a')).toHaveClass('active')
+  expect(document.querySelector('.current-node-banner strong')).toHaveTextContent('a')
+  expect(screen.queryByTitle('c')).toBeNull()
+
+  api.status = { running: false }
+  await poll()
+  expect(screen.queryByTitle('live only')).toBeNull()
+  expect(document.querySelector('.current-node-banner strong')).toHaveTextContent('未选择')
+})
+
+it('shows an unknown current node when opened during a hang, even with a saved selection', async () => {
+  const api = await panel({ hung: true, saved: 'c' })
+  expect(document.querySelector('.current-node-banner strong')).toHaveTextContent('未知')
+  expect(tile('c')).not.toHaveClass('active')
+  delete api.status.core_unresponsive_secs
+  await poll()
+  expect(tile('a')).toHaveClass('active')
+})
+
+it('translates a hang reported by a switch before the next status poll', async () => {
+  const api = await panel()
+  api.status.core_unresponsive_secs = 34
+  await act(async () => fireEvent.click(tile('c')))
+  expect(document.querySelector('.toast.error')).toHaveTextContent('sing-box 没有响应')
+  expect(tile('a')).toHaveClass('active')
 })
 
 it('shows results and progress from a single stream split inside a UTF-8 character', async () => {
@@ -439,4 +511,63 @@ it('uses translated connection errors for controller failures', async () => {
   expect(screen.getByText('关闭连接失败 (502)')).toBeVisible()
   expect(screen.getByText('关闭全部连接失败 (502)')).toBeVisible()
   expect(screen.queryByText(/Internal controller error/)).toBeNull()
+})
+
+it('keeps the badge, large dot and title in sync as status changes', async () => {
+  const api = await panel()
+  api.configured = true
+  for (const [status, state, badge, title] of [
+    [{ running: false, initializing: true }, 'initializing', '初始化中', 'Sing-box 初始化中'],
+    [{ running: true, core_unresponsive_secs: 30 }, 'unresponsive', '没有响应', 'sing-box 没有响应'],
+    [{ running: true, node_health: { state: 'all_down' } }, 'nodeDown', '节点不可用', '节点不可用'],
+    [{ running: true }, 'running', '运行中', 'Sing-box 运行中'],
+    [{ running: false, recovery: { state: 'waiting' } }, 'interrupted', '已中断', 'Sing-box 已中断'],
+    [{ running: false }, 'stopped', '已停止', 'Sing-box 已停止'],
+  ]) {
+    api.status = status
+    await poll()
+    expect(document.querySelector('.run-badge')).toHaveTextContent(badge)
+    expect(document.querySelector('.run-badge')).toHaveClass(state)
+    expect(document.querySelector('.status-pill-icon')).toHaveClass(state)
+    expect(document.querySelector('.status-title')).toHaveTextContent(title)
+  }
+})
+
+it('sends one restart, keeps the button busy across polls and refreshes the proxy views', async () => {
+  const restart = deferred()
+  const api = await panel({ pending: { '/api/service/restart': restart.promise } })
+  expect(screen.queryByRole('button', { name: '重启 sing-box' })).not.toBeInTheDocument()
+  api.status.core_unresponsive_secs = 34
+  await poll()
+  const button = screen.getByRole('button', { name: '重启 sing-box' })
+  act(() => {
+    fireEvent.click(button)
+    fireEvent.click(button)
+  })
+  expect(button).toBeDisabled()
+  expect(button).toHaveAttribute('aria-busy', 'true')
+  expect(button.querySelector('.spin')).toBeInTheDocument()
+  expect(fetch.mock.calls.filter(([url]) => url === '/api/service/restart')).toHaveLength(1)
+  api.status = { running: true, mode: 'global', pid: 12 }
+  await poll()
+  expect(button).toBeDisabled()
+  fetch.mockClear()
+  await act(async () => restart.resolve())
+  expect(api.writes).toEqual([['POST', '/api/service/restart', undefined]])
+  expect(screen.getByText('sing-box 已重启')).toBeInTheDocument()
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(expect.arrayContaining(['/api/status', '/api/proxies', '/api/clash/proxies']))
+  expect(button).not.toBeInTheDocument()
+})
+
+it('offers the same restart for a leftover core and shows a failed request', async () => {
+  const api = await panel()
+  api.status = { running: false, leftover_core_pid: 14, recovery: { state: 'gave_up' } }
+  await poll()
+  fetch.mockClear()
+  fetch.mockResolvedValueOnce(Response.json({ success: false, message: 'Cannot restart' }, { status: 409 }))
+  await act(async () => click('结束并重新启动'))
+  expect(fetch.mock.calls[0]).toEqual(['/api/service/restart', expect.objectContaining({ method: 'POST' })])
+  expect(screen.getByText('Cannot restart')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '结束并重新启动' })).toBeEnabled()
+  expect(fetch).toHaveBeenCalledWith('/api/status')
 })

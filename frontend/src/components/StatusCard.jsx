@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import {
   ArrowUp,
   ArrowDown,
@@ -9,7 +9,7 @@ import {
   Share2,
 } from 'lucide-react'
 import { Button, SectionCard } from './ui.jsx'
-import { classNames, formatUptime, formatSpeed } from '../utils.js'
+import { classNames, formatUptime, formatSpeed, isLeftoverCoreError, serviceStarting, serviceState } from '../utils.js'
 import { useI18n } from '../i18n.jsx'
 
 function autostartReasonText(reason, t, file, fallback) {
@@ -83,12 +83,41 @@ function AutostartRow({ autostart, onToggle, showToast }) {
   )
 }
 
+function TimedMessage({ message, time }) {
+  const [before, after] = message.split('{time}')
+  return <span>{before}<span aria-hidden="true">{time}</span>{after}</span>
+}
+
+function UnresponsiveMessage({ seconds, pool, restart }) {
+  const { t } = useI18n()
+  if (restart?.state === 'restarting') return <span>{t('recovery.autoRestarting')}</span>
+  const elapsed = seconds < 60
+    ? t('recovery.seconds', { count: seconds })
+    : t('recovery.minutes', { count: Math.floor(seconds / 60) })
+  const wait = restart?.next_attempt_secs
+  return (
+    <>
+      <TimedMessage message={t(pool ? 'recovery.unresponsivePool' : 'recovery.unresponsive')} time={elapsed} />
+      {restart?.state === 'waiting' && (
+        <TimedMessage
+          message={t('recovery.autoRetry')}
+          time={wait < 60
+            ? t('recovery.inSeconds', { count: wait })
+            : t('recovery.inMinutes', { count: Math.ceil(wait / 60) })}
+        />
+      )}
+      {restart?.state === 'limited' && <span>{t('recovery.autoLimit')}</span>}
+    </>
+  )
+}
+
 export function StatusCard({
   status,
   traffic,
   loadingAction,
   onToggleService,
   onRetryNow,
+  onRestart,
   onSetMode,
   onOpenConnections,
   autostart = null,
@@ -96,6 +125,25 @@ export function StatusCard({
   showToast
 }) {
   const { t } = useI18n()
+  const [pendingRestart, setPendingRestart] = useState(null)
+  const restartInFlight = useRef(false)
+  const state = serviceState(status, loadingAction)
+  const leftover = status.leftover_core_pid != null
+  const automatic = status.core_restart
+  const restarting = automatic?.state === 'restarting'
+  const unresponsive = restarting || status.core_unresponsive_secs != null
+  const restartAction = pendingRestart || (leftover ? 'recovery.endAndRestart' : unresponsive ? 'recovery.restart' : null)
+  const restart = async () => {
+    if (restartInFlight.current) return
+    restartInFlight.current = true
+    setPendingRestart(restartAction)
+    try {
+      await onRestart()
+    } finally {
+      restartInFlight.current = false
+      setPendingRestart(null)
+    }
+  }
 
   const recovery = status.recovery || null
   const recoveryWaiting = recovery?.state === 'waiting'
@@ -119,20 +167,18 @@ export function StatusCard({
     })
   const currentMode = status.mode || 'global'
   const modeSwitching = loadingAction === 'mode'
-  const starting = loadingAction === 'start' || ['preparing', 'starting'].includes(status.runtime?.phase) || recoveryStarting
+  const starting = serviceStarting(status, loadingAction)
   const modeControlDisabled = modeSwitching || status.initializing || starting
   const modes = [
     { value: 'global', label: t('mode.global'), icon: Globe2 },
     { value: 'process', label: t('mode.process'), icon: ListFilter },
     { value: 'pool', label: t('mode.pool'), icon: Share2 },
   ]
-  const stateLabel = status.initializing || starting
-    ? t('status.initializing')
-    : status.running
-      ? t('status.running')
-      : interrupted
-        ? t('status.interrupted')
-        : t('status.stopped')
+  const title = {
+    unresponsive: t('status.unresponsiveTitle'),
+    interrupted: t('status.interruptedTitle'),
+    nodeDown: t('status.nodeDown'),
+  }[state] || t('status.singbox', { state: t(`status.${state}`) })
 
   const waitSeconds = recovery?.next_attempt_secs ?? 0
   const subtitle = status.running
@@ -176,26 +222,28 @@ export function StatusCard({
       ].filter(Boolean).join(' ')
       : ''
   const recoveryAction = recoveryGaveUp ? t('recovery.startAfterFix') : ''
-  const runtimeError = status.runtime?.error
+  const runtimeError = isLeftoverCoreError(status.leftover_core_pid, status.runtime?.error)
+    ? null : status.runtime?.error
   const recoveryReasonShown = Boolean((recoveryWaiting || recoveryGaveUp) && recovery?.last_error)
   const duplicateReason = recoveryReasonShown && runtimeError && (
     runtimeError.includes(recovery.last_error) || recovery.last_error.includes(runtimeError)
   )
   const showRecoveredNote = status.running
+    && !unresponsive
     && (recovery?.exits ?? 0) > 0
     && typeof recovery?.last_exit_secs === 'number'
     && recovery.last_exit_secs < 24 * 60 * 60
+  const showRestartNote = status.running && !unresponsive
+    && automatic?.state === 'recovered' && automatic.last_restart_secs < 24 * 60 * 60
 
   const statusRow = (
     <div className="status-card-body">
       <div className="status-left-wrap">
-        <div className="status-pill-icon"><span className="status-pill-dot" /></div>
+        <div className={classNames('status-pill-icon', state)}><span className="status-pill-dot" /></div>
         <div className="status-copy">
-          <div className="status-title">
-            {t('status.singbox', { state: stateLabel })}
-          </div>
-          <div className="status-subtitle">{subtitle}</div>
-          {status.mode !== 'pool' && !interrupted && (
+          <div className="status-title">{title}</div>
+          {!leftover && !restarting && <div className="status-subtitle">{subtitle}</div>}
+          {status.mode !== 'pool' && !interrupted && !restartAction && (
             <>
               <div className="routing-note" role="status">
                 {t(starting || status.initializing ? 'routing.detecting' : status.running ? 'routing.ready' : 'routing.onStart')}
@@ -210,7 +258,23 @@ export function StatusCard({
               )}
             </>
           )}
-          {recoveryAlert && (
+          {restartAction && (
+            <div className="routing-error recovery-alert restart-alert" role="alert">
+              {leftover && <span>{t('recovery.leftover')}</span>}
+              {unresponsive && <UnresponsiveMessage seconds={status.core_unresponsive_secs} pool={currentMode === 'pool'} restart={automatic} />}
+              {(!restarting || pendingRestart) && (
+                <Button
+                  tone="primary"
+                  disabled={Boolean(loadingAction)}
+                  loading={Boolean(pendingRestart) || loadingAction === 'restart'}
+                  onClick={restart}
+                >
+                  {t(restartAction)}
+                </Button>
+              )}
+            </div>
+          )}
+          {!restartAction && recoveryAlert && (
             <div className="routing-error recovery-alert" role="alert">
               <span>{recoveryAlert}</span>
               {recovery?.last_error && (
@@ -240,7 +304,19 @@ export function StatusCard({
               })}
             </div>
           )}
-          {recovery?.unrecorded && (
+          {showRestartNote && (
+            <div className="routing-note" role="status">
+              <TimedMessage
+                message={automatic.count > 1
+                  ? t('recovery.restartedMany', { count: automatic.count, time: '{time}' })
+                  : t('recovery.restarted')}
+                time={t(automatic.count > 1 ? 'recovery.lastRestart' : 'recovery.restartTime', {
+                  time: formatUptime(Math.max(1, automatic.last_restart_secs)),
+                })}
+              />
+            </div>
+          )}
+          {!restartAction && recovery?.unrecorded && (
             <div className="routing-note" role="status">{t('recovery.unrecorded')}</div>
           )}
         </div>

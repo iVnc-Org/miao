@@ -13,7 +13,7 @@ use crate::models::{LastProxy, NodeHealthState};
 use crate::services::proxy::load_last_proxy;
 use crate::state::{AppState, NodeHealthRuntime};
 
-use super::routing::RuntimePhase;
+use super::{core_watch::while_responsive, routing::RuntimePhase};
 
 pub(crate) const CONTROLLER_BASE: &str = "http://127.0.0.1:6262";
 pub(crate) const PROBE_URLS: [&str; 2] =
@@ -1368,26 +1368,25 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Option<LastProxy>>,
 {
-    let guard = state.config_update.lock().await;
-    if !decision_valid(&state, &client, &base, &timings, &basis, &load_selection).await {
-        return ChangeOutcome::Dropped;
-    }
-
-    let result = client
-        .put(selector_url(&base))
-        .timeout(timings.controller_timeout)
-        .json(&serde_json::json!({ "name": target }))
-        .send()
-        .await;
-    let applied = result
-        .as_ref()
-        .is_ok_and(|response| response.status().is_success());
-    drop(guard);
-
-    if !applied {
-        return ChangeOutcome::Failed;
-    }
-    ChangeOutcome::Applied
+    let _guard = state.config_update.lock().await;
+    while_responsive(&state, async {
+        if !decision_valid(&state, &client, &base, &timings, &basis, &load_selection).await {
+            return ChangeOutcome::Dropped;
+        }
+        let result = client
+            .put(selector_url(&base))
+            .timeout(timings.controller_timeout)
+            .json(&serde_json::json!({ "name": target }))
+            .send()
+            .await;
+        if result.is_ok_and(|response| response.status().is_success()) {
+            ChangeOutcome::Applied
+        } else {
+            ChangeOutcome::Failed
+        }
+    })
+    .await
+    .unwrap_or(ChangeOutcome::Dropped)
 }
 
 fn spawn_action<F, Fut>(
@@ -1560,7 +1559,9 @@ async fn observe_machine<F, Fut>(
         machine.observe_core_unavailable();
         return;
     };
-    let Some(selector) = fetch_selector(&state.http_client, base, timings).await else {
+    let Some(Some(selector)) =
+        while_responsive(state, fetch_selector(&state.http_client, base, timings)).await
+    else {
         return;
     };
     let saved = saved_proxy_name(load_selection().await);

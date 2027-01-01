@@ -993,6 +993,7 @@ mod tests {
             ("GET", "/api/autostart"),
             ("PUT", "/api/autostart"),
             ("GET", "/api/status"),
+            ("POST", "/api/service/restart"),
             ("GET", "/api/nodes"),
             ("GET", "/api/subs"),
             ("PUT", "/api/subs/schedule"),
@@ -1098,18 +1099,20 @@ mod tests {
             app.clone().oneshot(websocket).await.unwrap().status(),
             StatusCode::FORBIDDEN
         );
-        let r = app
-            .clone()
-            .oneshot(req(
-                "POST",
-                "/api/service/stop",
-                Some(&cookie),
-                None,
-                serde_json::json!({}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        for path in ["/api/service/stop", "/api/service/restart"] {
+            let r = app
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    path,
+                    Some(&cookie),
+                    None,
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{path}");
+        }
         let mut request = req(
             "POST",
             "/api/auth/logout",

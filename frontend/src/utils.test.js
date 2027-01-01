@@ -20,8 +20,28 @@ import {
   validateVlessFlow,
   buildTransportPayload,
   backendActionMessage,
+  serviceState,
 } from './utils.js'
 import { translate } from './i18n.jsx'
+
+it.each([
+  ['initializing', { initializing: true, running: true }],
+  ['initializing', { runtime: { phase: 'preparing' } }],
+  ['initializing', { runtime: { phase: 'starting' } }],
+  ['initializing', { recovery: { state: 'starting' } }],
+  ['initializing', {}, 'start'],
+  ['initializing', { running: true }, 'restart'],
+  ['unresponsive', { running: true, core_unresponsive_secs: 0, node_health: { state: 'down' } }],
+  ['nodeDown', { running: true, node_health: { state: 'down' } }],
+  ['nodeDown', { running: true, node_health: { state: 'all_down' } }],
+  ['running', { running: true, node_health: { state: 'switched' } }],
+  ['running', { running: true, recovery: { state: 'waiting' } }],
+  ['interrupted', { recovery: { state: 'waiting' } }],
+  ['interrupted', { recovery: { state: 'gave_up' } }],
+  ['stopped', { running: false, node_health: { state: 'down' } }],
+])('reports %s for %j', (state, status, action) => {
+  expect(serviceState(status, action)).toBe(state)
+})
 
 describe('formatters', () => {
   it('formats uptime and throughput values', () => {

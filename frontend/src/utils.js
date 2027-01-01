@@ -3,6 +3,41 @@
 export const API_HEADERS = { 'Content-Type': 'application/json' }
 export const POLL_INTERVAL = 3000
 
+export class CoreUnresponsive extends Error {}
+
+export async function fetchController(...args) {
+  const response = await fetch(...args)
+  if (response.status === 503) {
+    const error = await response.clone().json().catch(() => null)
+    if (error?.message === 'sing-box is not responding') throw new CoreUnresponsive(error.message)
+  }
+  return response
+}
+
+export function isLeftoverCoreError(leftoverCorePid, message) {
+  return leftoverCorePid != null
+    && typeof message === 'string'
+    && ['NETWORK_RESOURCES_IN_USE', 'DNS_PORT_CONFLICT'].some((code) => message.includes(code))
+}
+
+export function serviceStarting(status, loadingAction) {
+  return loadingAction === 'start' || loadingAction === 'restart'
+    || status.core_restart?.state === 'restarting'
+    || ['preparing', 'starting'].includes(status.runtime?.phase)
+    || status.recovery?.state === 'starting'
+}
+
+export function serviceState(status, loadingAction) {
+  if (status.core_restart?.state === 'restarting') return 'unresponsive'
+  if (status.initializing || serviceStarting(status, loadingAction)) return 'initializing'
+  if (status.core_unresponsive_secs != null) return 'unresponsive'
+  if (status.running) {
+    return ['down', 'all_down'].includes(status.node_health?.state) ? 'nodeDown' : 'running'
+  }
+  if (['waiting', 'gave_up'].includes(status.recovery?.state)) return 'interrupted'
+  return 'stopped'
+}
+
 export const CONNECTIVITY_SITES = [
   { name: 'Google', url: 'https://www.google.com' },
   { name: 'GitHub', url: 'https://github.com' },

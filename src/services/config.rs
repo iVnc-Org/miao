@@ -488,7 +488,7 @@ pub(crate) async fn apply_config_change_with_epoch(
                         save_err,
                     ));
                 }
-                match restart_with_previous_config(old_config, state).await {
+                match restart_with_previous_config(old_config, state, epoch).await {
                     Ok(()) if store_restore_error.is_none() => Err(AppError::context(
                         "Failed to persist config change; restored previous runtime config",
                         save_err,
@@ -521,7 +521,7 @@ pub(crate) async fn apply_config_change_with_epoch(
                     apply_err,
                 ));
             }
-            match restore_previous_running_config(old_config, state).await {
+            match restore_previous_running_config(old_config, state, epoch).await {
                 Ok(()) if store_restore_error.is_none() => Err(AppError::context(
                     "Failed to apply config change; restored previous runtime config",
                     apply_err,
@@ -683,6 +683,7 @@ fn config_has_no_nodes(config: &Config) -> bool {
 async fn restore_previous_running_config(
     old_config: &Config,
     state: &Arc<AppState>,
+    epoch: u64,
 ) -> AppResult<()> {
     if config_has_no_nodes(old_config) {
         stop_sing_internal(state).await?;
@@ -708,10 +709,14 @@ async fn restore_previous_running_config(
         return Ok(());
     }
 
-    restart_with_previous_config(old_config, state).await
+    restart_with_previous_config(old_config, state, epoch).await
 }
 
-async fn restart_with_previous_config(old_config: &Config, state: &Arc<AppState>) -> AppResult<()> {
+async fn restart_with_previous_config(
+    old_config: &Config,
+    state: &Arc<AppState>,
+    epoch: u64,
+) -> AppResult<()> {
     stop_sing_internal(state).await?;
 
     if config_has_no_nodes(old_config) {
@@ -722,7 +727,7 @@ async fn restart_with_previous_config(old_config: &Config, state: &Arc<AppState>
     if let Err(cache_err) = restore_config_from_cache(old_config, state).await {
         warn!(error = %cache_err, "Failed to restore runtime config from cache for rollback; regenerating previous config");
     } else {
-        match start_sing_internal(state).await {
+        match start_sing_internal(state, epoch).await {
             Ok(()) => {
                 let store = load_sub_nodes().await;
                 let outcome = gen_outcome_from_store(old_config, &store);
@@ -738,7 +743,7 @@ async fn restart_with_previous_config(old_config: &Config, state: &Arc<AppState>
 
     let outcome =
         regenerate_without_restart_runtime(old_config, state, SubFetchPolicy::CacheOnly).await?;
-    start_sing_internal(state)
+    start_sing_internal(state, epoch)
         .await
         .map_err(|e| AppError::context("Failed to restart sing-box with previous config", e))?;
     finalize_started_config(old_config, state, &outcome).await;
@@ -1510,6 +1515,21 @@ async fn restart_generated_runtime(
     state: &Arc<AppState>,
     epoch: u64,
 ) -> AppResult<()> {
+    preflight_restart(config, state, epoch).await?;
+    stop_sing_internal(state).await?;
+
+    super::singbox::start_sing_with_mode(state, config.mode, epoch)
+        .await
+        .map_err(|e| AppError::context("Failed to restart sing-box", e))?;
+    info!("sing-box restarted successfully");
+    Ok(())
+}
+
+pub(crate) async fn preflight_restart(
+    config: &Config,
+    state: &Arc<AppState>,
+    epoch: u64,
+) -> AppResult<()> {
     super::routing::cancellable(state, epoch, validate_sing_box_config())
         .await
         .map_err(|e| AppError::context("Config validation failed, not restarting", e))?;
@@ -1520,13 +1540,6 @@ async fn restart_generated_runtime(
         .map_err(|e| AppError::context("Firewall preparation failed, not restarting", e))?;
 
     super::routing::cancellable(state, epoch, super::openwrt_dns::preflight(config)).await?;
-
-    stop_sing_internal(state).await?;
-
-    super::singbox::start_sing_with_mode(state, config.mode)
-        .await
-        .map_err(|e| AppError::context("Failed to restart sing-box", e))?;
-    info!("sing-box restarted successfully");
     Ok(())
 }
 
@@ -1773,7 +1786,9 @@ pub(super) async fn apply_subscription_refresh(
                 .err()
                 .map(|error| format!("subscription cache rollback failed: {error}"));
             let runtime_error = if was_running {
-                restore_previous_running_config(config, state).await.err()
+                restore_previous_running_config(config, state, epoch)
+                    .await
+                    .err()
             } else {
                 restore_previous_stopped_config(config, state).await.err()
             }
@@ -4639,6 +4654,7 @@ mod tests {
 
     #[tokio::test]
     async fn superseded_epoch_apply_leaves_store_config_and_core_untouched() {
+        let _runtime_lock = crate::test_support::runtime_dir_lock().lock().await;
         let _store_lock = crate::test_support::subscription_store_lock().lock().await;
         let old_config = Config::default();
         let new_config = Config {
