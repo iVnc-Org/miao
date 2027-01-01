@@ -7,6 +7,7 @@ use axum::{
 
 use crate::handlers::{
     clash::{get_proxies, switch_proxy, test_proxy_delay, traffic_ws},
+    delays::test_delays,
     nodes::{add_node, delete_node, get_node_inventory, get_nodes, update_node},
     proxy::set_last_proxy,
     service::{
@@ -89,6 +90,7 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/nodes", put(update_node))
         .route("/api/nodes", delete(delete_node))
         .route("/api/proxies", get(get_node_inventory))
+        .route("/api/delays", post(test_delays))
         .route("/api/clash/proxies", get(get_proxies))
         .route("/api/clash/proxies/{group}", put(switch_proxy))
         .route("/api/clash/proxies/{name}/delay", get(test_proxy_delay))

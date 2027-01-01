@@ -1,4 +1,5 @@
 import { useAuthActions } from './authActions.js'
+import { useProxySelection } from './hooks/useProxySelection.js'
 import { useVps } from './hooks/useVps.js'
 import { VpsModal, VpsStatus } from './components/VpsModal.jsx'
 import { useUpgrade } from './hooks/useUpgrade.js'
@@ -108,7 +109,7 @@ export default function App() {
     testPoolEndpoint,
     clearPoolTestResult,
   } = usePool(status.mode)
-  const { primaryGroupName, primaryGroup, fetchProxies } = useProxies(status)
+  const { primaryGroupName, primaryGroup, fetchProxies, selectProxy } = useProxies(status)
   const { traffic, closeSockets } = useTraffic(status)
   const {
     connectionsInfo,
@@ -119,7 +120,10 @@ export default function App() {
     closeAllConnections,
   } = useConnections(status, clashApiBase)
   const { versionInfo, fetchVersion } = useVersion()
-  const { delays, testingNodes, testingGroup, testDelay, testGroupDelays } = useDelays()
+  const { delays, testingNodes, progress, testDelay, testGroupDelays } = useDelays()
+  const { switchProxy, cancelChoice, chooseAfterSetup, choosing, setupMessage, testAll, useFastest } = useProxySelection({
+    status, primaryGroup, fetchStatus, testGroupDelays, selectProxy, setNodeInventory, showToast,
+  })
   const { 
     connectivityResults, 
     testingConnectivity, 
@@ -200,8 +204,12 @@ export default function App() {
 
   // 首次加载：获取初始状态后再决定显示 onboarding 还是 dashboard
   useEffect(() => {
+    const statusRequest = fetchStatus()
+    statusRequest.then((initialStatus) => {
+      if (initialStatus?.running) fetchProxies()
+    })
     Promise.all([
-      fetchStatus(),
+      statusRequest,
       fetchAutostart(),
       fetchSubs(),
       fetchNodes(),
@@ -267,13 +275,15 @@ export default function App() {
     return () => mediaQuery.removeEventListener('change', handleChange)
   }, [])
 
-  const refreshProxyViews = useCallback(async () => {
+  const refreshProxyViews = useCallback(async (started = false) => {
     const tasks = [fetchNodeInventory(), fetchPoolEndpoints(status.mode)]
-    if (status.running) tasks.push(fetchProxies())
+    if (started) tasks.push(fetchStatus())
+    if (started || status.running) tasks.push(fetchProxies())
     await Promise.all(tasks)
-  }, [fetchNodeInventory, fetchPoolEndpoints, fetchProxies, status.mode, status.running])
+  }, [fetchNodeInventory, fetchPoolEndpoints, fetchProxies, fetchStatus, status.mode, status.running])
 
   const performServiceAction = useCallback(async (action) => {
+    cancelChoice()
     try {
       if (action === 'stop') {
         await apiCall('service/stop', { method: 'POST' }, 'stop')
@@ -291,6 +301,7 @@ export default function App() {
       else showToast(error.message, 'error')
     }
   }, [
+    cancelChoice,
     status.mode,
     apiCall,
     fetchStatus,
@@ -320,6 +331,7 @@ export default function App() {
   ])
 
   const applyProxyMode = useCallback(async (nextMode) => {
+    cancelChoice()
     try {
       const response = await apiCall(
         'mode',
@@ -338,6 +350,7 @@ export default function App() {
       return null
     }
   }, [
+    cancelChoice,
     apiCall,
     fetchStatus,
     fetchNodeInventory,
@@ -427,31 +440,6 @@ export default function App() {
     await fetchStatus()
   }, [apiCall, fetchStatus])
 
-  const handleSwitchProxy = useCallback(async (groupName, nodeName) => {
-    if (!status.running) return
-    try {
-      const response = await fetch(`${clashApiBase}/proxies/${encodeURIComponent(groupName)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: nodeName }),
-      })
-      if (!response.ok) {
-        const details = (await response.text()).trim()
-        throw new Error(details || t('toast.switchFailedStatus', { status: response.status }))
-      }
-      await fetchProxies()
-      setNodeInventory((previous) => ({ ...previous, current: nodeName }))
-      fetch('/api/last-proxy', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ group: groupName, name: nodeName }),
-      }).catch((err) => console.warn('Failed to save last proxy:', err))
-      showToast(t('toast.switchNode', { name: nodeName }), 'success')
-    } catch {
-      showToast(t('toast.switchFailed'), 'error')
-    }
-  }, [status.running, clashApiBase, fetchProxies, setNodeInventory, showToast, t])
-
   const handleAddSubscription = useCallback(async (input) => {
     const isContent = input.mode === 'content'
     if (!isContent) {
@@ -475,7 +463,10 @@ export default function App() {
         },
         'addSub'
       )
-      await Promise.all([fetchSubs(), refreshProxyViews()])
+      const firstSetup = response.data?.first_setup === true
+      const refresh = Promise.all([fetchSubs(), refreshProxyViews(firstSetup)])
+      if (firstSetup) await chooseAfterSetup(refresh)
+      else await refresh
       if (response.data?.failure) {
         showToast(
           t('toast.subAddedNoNodes', { reason: subFailureText(response.data.failure, t) }),
@@ -489,7 +480,7 @@ export default function App() {
       showToast(error.data?.failure ? subFailureText(error.data.failure, t) : error.message, 'error')
       return false
     }
-  }, [apiCall, fetchSubs, refreshProxyViews, showToast, t])
+  }, [apiCall, chooseAfterSetup, fetchSubs, refreshProxyViews, showToast, t])
 
   const handleDeleteSubscription = useCallback(async (url) => {
     try {
@@ -718,11 +709,6 @@ export default function App() {
     testDelay(clashApiBase, nodeName)
   }, [status.running, clashApiBase, testDelay])
 
-  const handleTestGroupDelays = useCallback((groupName, nodeNames) => {
-    if (!status.running) return
-    testGroupDelays(clashApiBase, groupName, nodeNames)
-  }, [status.running, clashApiBase, testGroupDelays])
-
   const handleTestSingleSite = useCallback((site) => {
     testSingleSite(site)
   }, [testSingleSite])
@@ -863,12 +849,15 @@ export default function App() {
               currentNodeMeta={currentNodeMeta}
               delays={delays}
               testingNodes={testingNodes}
-              testingGroup={testingGroup}
+              progress={progress}
+              choosing={choosing}
+              setupMessage={setupMessage}
               autoSwitchBusy={loadingAction === 'autoSwitch'}
               showToast={showToast}
               onTestDelay={handleTestDelay}
-              onTestGroupDelays={handleTestGroupDelays}
-              onSwitchProxy={handleSwitchProxy}
+              onTestGroupDelays={testAll}
+              onUseFastest={useFastest}
+              onSwitchProxy={switchProxy}
               onToggleAutoSwitch={handleToggleAutoSwitch}
               onOpenAddNode={handleOpenAddNode}
             />

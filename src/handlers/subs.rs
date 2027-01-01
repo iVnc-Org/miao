@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use crate::handlers::restoring_proxy_suffix;
 use crate::models::{
-    ApiResponse, ContentSubRequest, RefreshFailure, RefreshSubsData, ReplaceSubRequest, SubFailure,
-    SubFailureData, SubFailureKind, SubRequest, SubState, SubStatus,
+    ApiResponse, Config, ContentSubRequest, LastProxy, RefreshFailure, RefreshSubsData,
+    ReplaceSubRequest, SubFailure, SubFailureData, SubFailureKind, SubRequest, SubState, SubStatus,
 };
 use crate::responses::{status_error, status_error_data, success, success_no_data, HandlerResult};
 use crate::services::{
@@ -15,6 +15,7 @@ use crate::services::{
         persist_subscription_change_without_runtime, refresh_subscriptions_runtime, save_config_to,
         sing_box_pid, SubFetchPolicy,
     },
+    proxy::load_last_proxy,
     runtime,
     singbox::sing_box_is_running,
     sub_nodes::{
@@ -184,10 +185,50 @@ async fn insert_ok_sub_status(state: &AppState, url: &str, store: &SubNodeStore)
         .insert(url.to_string(), status);
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum AddSubData {
+    Failure(SubFailureData),
+    Setup { first_setup: bool },
+}
+
+async fn subscription_added(
+    state: &Arc<AppState>,
+    old_config: &Config,
+    (should_start, was_running): (bool, bool),
+    epoch: u64,
+    label: &str,
+    saved: impl std::future::Future<Output = Option<LastProxy>>,
+) -> HandlerResult<AddSubData> {
+    if !should_start {
+        return Ok(success_no_data(format!(
+            "{label} added{}",
+            restoring_proxy_suffix(state).await
+        )));
+    }
+    record_successful_subscription_start(state, epoch)
+        .await
+        .map_err(|error| status_error(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    if was_running {
+        return Ok(success_no_data(format!(
+            "{label} added and sing-box restarted"
+        )));
+    }
+    let message = format!("{label} added and sing-box started");
+    if old_config.subs.is_empty()
+        && old_config.nodes.is_empty()
+        && saved.await.is_none()
+        && runtime::mark_setup_complete(state).await
+    {
+        return Ok(success(message, AddSubData::Setup { first_setup: true }));
+    }
+    Ok(success_no_data(message))
+}
+
 pub async fn add_sub(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SubRequest>,
-) -> HandlerResult<SubFailureData> {
+) -> HandlerResult<AddSubData> {
     if let Err(e) = Validator::subscription_url(&req.url) {
         return Err(status_error(StatusCode::BAD_REQUEST, e));
     }
@@ -214,9 +255,9 @@ pub async fn add_sub(
         .map_err(|e| status_error(StatusCode::CONFLICT, e))?;
     let fetched = match fetched_result {
         Err(fetch_error) => {
-            let data = SubFailureData {
+            let data = AddSubData::Failure(SubFailureData {
                 failure: fetch_error.failure.clone(),
-            };
+            });
             let reason = sub_failure_message(&fetch_error.failure);
             if old_config.subs.is_empty() {
                 return Err(status_error_data(StatusCode::BAD_REQUEST, reason, data));
@@ -289,25 +330,21 @@ pub async fn add_sub(
     }
 
     insert_ok_sub_status(&state, &req.url, &staged_store).await;
-    if should_start {
-        if let Err(error) = record_successful_subscription_start(&state, epoch).await {
-            return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, error));
-        }
-        if was_running {
-            return Ok(success_no_data("Subscription added and sing-box restarted"));
-        }
-        return Ok(success_no_data("Subscription added and sing-box started"));
-    }
-    Ok(success_no_data(format!(
-        "Subscription added{}",
-        restoring_proxy_suffix(&state).await
-    )))
+    subscription_added(
+        &state,
+        &old_config,
+        (should_start, was_running),
+        epoch,
+        "Subscription",
+        load_last_proxy(),
+    )
+    .await
 }
 
 pub async fn add_sub_content(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ContentSubRequest>,
-) -> HandlerResult {
+) -> HandlerResult<AddSubData> {
     let content = req.content.trim().to_string();
     if content.is_empty() {
         return Err(status_error(
@@ -421,23 +458,15 @@ pub async fn add_sub_content(
     }
 
     insert_ok_sub_status(&state, &source, &staged_store).await;
-    if should_start {
-        if let Err(error) = record_successful_subscription_start(&state, epoch).await {
-            return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, error));
-        }
-        if was_running {
-            return Ok(success_no_data(
-                "Local subscription added and sing-box restarted",
-            ));
-        }
-        return Ok(success_no_data(
-            "Local subscription added and sing-box started",
-        ));
-    }
-    Ok(success_no_data(format!(
-        "Local subscription added{}",
-        restoring_proxy_suffix(&state).await
-    )))
+    subscription_added(
+        &state,
+        &old_config,
+        (should_start, was_running),
+        epoch,
+        "Local subscription",
+        load_last_proxy(),
+    )
+    .await
 }
 
 pub async fn delete_sub(
@@ -1071,6 +1100,184 @@ mod tests {
         assert!(!wanted.running);
         assert!(!wanted.user_stopped);
         assert!(!path.exists());
+    }
+
+    struct SetupDir(std::path::PathBuf);
+
+    impl SetupDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "miao-setup-{}-{}",
+                std::process::id(),
+                std::thread::current().name().unwrap_or("test")
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        async fn state(&self, config: Config) -> Arc<crate::state::AppState> {
+            let state = app_state(config);
+            crate::services::runtime::use_test_path(&state, self.0.join("runtime.json")).await;
+            state
+        }
+
+        async fn add(
+            &self,
+            old: Config,
+            start: (bool, bool),
+            saved: Option<&str>,
+            label: &str,
+        ) -> String {
+            let state = self.state(old.clone()).await;
+            let saved = saved.map(|name| super::LastProxy {
+                group: "proxy".into(),
+                name: name.into(),
+            });
+            let Json(response) =
+                super::subscription_added(&state, &old, start, 0, label, std::future::ready(saved))
+                    .await
+                    .unwrap_or_else(|(_, Json(error))| panic!("{}", error.message));
+            serde_json::to_string(&response).unwrap()
+        }
+    }
+
+    impl Drop for SetupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const STARTED: &str = r#"{"success":true,"message":"Subscription added and sing-box started"}"#;
+
+    #[tokio::test]
+    async fn first_setup_is_returned_for_both_kinds_of_subscription() {
+        for label in ["Subscription", "Local subscription"] {
+            let dir = SetupDir::new();
+            let response = dir.add(Config::default(), (true, false), None, label).await;
+            let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(value["data"], serde_json::json!({"first_setup": true}));
+            assert!(dir.0.join("first_setup").is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn first_setup_excludes_existing_subscriptions() {
+        let old = Config {
+            subs: vec!["old".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            SetupDir::new()
+                .add(old, (true, false), None, "Subscription")
+                .await,
+            STARTED
+        );
+    }
+
+    #[tokio::test]
+    async fn first_setup_excludes_manual_nodes() {
+        let old = Config {
+            nodes: vec!["old".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            SetupDir::new()
+                .add(old, (true, false), None, "Subscription")
+                .await,
+            STARTED
+        );
+    }
+
+    #[tokio::test]
+    async fn first_setup_excludes_a_saved_choice() {
+        assert_eq!(
+            SetupDir::new()
+                .add(
+                    Config::default(),
+                    (true, false),
+                    Some("old"),
+                    "Subscription"
+                )
+                .await,
+            STARTED
+        );
+    }
+
+    #[tokio::test]
+    async fn first_setup_excludes_restarting_an_already_running_proxy() {
+        assert_eq!(
+            SetupDir::new()
+                .add(Config::default(), (true, true), None, "Subscription")
+                .await,
+            r#"{"success":true,"message":"Subscription added and sing-box restarted"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn first_setup_excludes_a_stopped_proxy() {
+        assert_eq!(
+            SetupDir::new()
+                .add(
+                    Config::default(),
+                    (false, false),
+                    None,
+                    "Local subscription"
+                )
+                .await,
+            r#"{"success":true,"message":"Local subscription added"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn first_setup_does_not_repeat_after_deletion_and_restart() {
+        let dir = SetupDir::new();
+        let response = dir
+            .add(Config::default(), (true, false), None, "Local subscription")
+            .await;
+        assert!(response.contains("first_setup"));
+        std::fs::remove_file(dir.0.join("runtime.json")).unwrap();
+        assert_eq!(
+            dir.add(Config::default(), (true, false), None, "Subscription")
+                .await,
+            STARTED
+        );
+    }
+
+    #[tokio::test]
+    async fn first_setup_is_not_offered_after_clearing_an_existing_installation() {
+        use crate::services::runtime::{initialize_wanted_state, RuntimeStateReport};
+        let dir = SetupDir::new();
+        let state = dir
+            .state(Config {
+                nodes: vec!["old".into()],
+                ..Default::default()
+            })
+            .await;
+        initialize_wanted_state(
+            &state,
+            RuntimeStateReport {
+                state: Default::default(),
+                unrecorded: false,
+                warning: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            dir.add(Config::default(), (true, false), None, "Subscription")
+                .await,
+            STARTED
+        );
+    }
+
+    #[tokio::test]
+    async fn first_setup_is_omitted_when_the_record_cannot_be_written() {
+        let dir = SetupDir::new();
+        std::fs::create_dir(dir.0.join("first_setup")).unwrap();
+        assert_eq!(
+            dir.add(Config::default(), (true, false), None, "Subscription")
+                .await,
+            STARTED
+        );
     }
 
     #[tokio::test]

@@ -507,7 +507,6 @@ html[data-embed-mode='true'] .content-grid {
     min-height: 0;
     overflow: hidden;
 }
-html[data-embed-mode='true'] .left-column,
 html[data-embed-mode='true'] .right-column {
     overflow: hidden;
     min-height: min(70vh, 720px);
@@ -665,6 +664,7 @@ html[data-embed-mode='true'] .right-column {
 .banner-meta {
     color: var(--text-muted);
     font-size: 11px;
+    overflow-wrap: anywhere;
 }
 .banner-delay {
     display: flex;
@@ -698,6 +698,30 @@ html[data-embed-mode='true'] .right-column {
 .connectivity-item.timeout .connectivity-copy span:last-child {
     color: var(--danger);
 }
+.proxy-tools {
+    flex-shrink: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 12px 0;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+.proxy-tools input,
+.proxy-tools select {
+    min-width: 0;
+    min-height: 34px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--surface-soft);
+    color: var(--text);
+    outline-color: var(--accent);
+}
+.proxy-tools input::placeholder {
+    color: var(--text-muted);
+}
 .proxy-grid-wrap {
     flex: 1;
     min-height: 0;
@@ -710,18 +734,19 @@ html[data-embed-mode='true'] .right-column {
     gap: 8px;
 }
 .proxy-tile {
-    min-height: 76px;
+    min-width: 0;
+    min-height: 44px;
     display: flex;
-    flex-direction: column;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
     gap: 6px;
-    padding: 10px 12px;
+    padding: 5px 9px;
     border-radius: 6px;
     border: 1px solid var(--border);
     background: var(--tile);
     color: var(--text);
     text-align: left;
+    cursor: pointer;
 }
 .proxy-tile.active {
     background: var(--surface-blue-strong);
@@ -735,7 +760,8 @@ html[data-embed-mode='true'] .right-column {
     opacity: 0.72;
 }
 .proxy-tile-top {
-    width: 100%;
+    min-width: 0;
+    line-height: 15px;
 }
 .proxy-node-name {
     color: var(--text);
@@ -743,7 +769,7 @@ html[data-embed-mode='true'] .right-column {
     font-weight: 600;
 }
 .proxy-tag {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     gap: 5px;
     color: var(--text-strong);
@@ -759,6 +785,8 @@ html[data-embed-mode='true'] .right-column {
 }
 .proxy-test-chip {
     display: inline-flex;
+    flex-shrink: 0;
+    white-space: nowrap;
     align-items: center;
     gap: 4px;
     padding: 3px 6px;
@@ -1718,6 +1746,7 @@ html[data-embed-mode='true'] .right-column {
     position: fixed;
     top: 20px;
     right: 20px;
+    max-width: min(460px, 100% - 24px);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -1725,6 +1754,7 @@ html[data-embed-mode='true'] .right-column {
 }
 .toast {
     min-width: 220px;
+    overflow-wrap: anywhere;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -1802,11 +1832,25 @@ a.commit-badge:hover {
     }
 }
 @media (max-width: 1180px) {
-    .content-grid {
-        grid-template-columns: 1fr;
+    .workspace {
         overflow-y: auto;
     }
-    .left-column,
+    .content-grid {
+        grid-template-columns: minmax(0, 1fr);
+        flex: none;
+        min-height: auto;
+    }
+    .left-column {
+        min-height: max-content;
+    }
+    .left-column > .proxy-card,
+    .proxy-card .panel-card-body,
+    .proxy-grid-wrap {
+        flex: none;
+    }
+    .proxy-grid-wrap {
+        max-height: max(300px, 60vh);
+    }
     .right-column {
         overflow: hidden;
         min-height: min(52vh, 520px);
@@ -1848,12 +1892,19 @@ a.commit-badge:hover {
     }
 }
 html[data-embed-mode='true'] .content-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
 }
-html[data-embed-mode='true'] .proxy-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+html[data-embed-mode='true'] .left-column {
+    min-height: max-content;
 }
-html[data-embed-mode='true'] .left-column,
+html[data-embed-mode='true'] .proxy-card,
+html[data-embed-mode='true'] .proxy-card .panel-card-body,
+html[data-embed-mode='true'] .proxy-grid-wrap {
+    flex: none;
+}
+html[data-embed-mode='true'] .proxy-grid-wrap {
+    max-height: max(300px, 60vh);
+}
 html[data-embed-mode='true'] .right-column {
     overflow: hidden;
     min-height: min(70vh, 720px);
@@ -2047,14 +2098,25 @@ html[data-embed-mode='true'] .modal-card {
     min-width: 0;
     max-width: 100%;
     overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
 }
-.proxy-node-name {
-    display: inline-block;
-}
-.proxy-tag {
-    max-width: 100%;
+.proxy-setup-note {
+    flex-shrink: 0;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border-soft);
+    color: var(--text-muted);
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
 }
 .node-health-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
     flex-shrink: 0;
     padding: 10px 16px;
     border-bottom: 1px solid var(--border-soft);

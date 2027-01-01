@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { API_HEADERS } from '../utils.js'
 import { useWebSocket } from './useWebSocket.js'
+import { readDelays } from './delayStream.js'
 
 const DELAY_RESULTS_STORAGE_KEY = 'miao.delay-results.v1'
 const CONNECTIVITY_RESULTS_STORAGE_KEY = 'miao.connectivity-results.v1'
@@ -365,18 +366,28 @@ export function usePool(mode) {
 
 export function useProxies(status) {
   const [proxies, setProxies] = useState({})
+  const requestId = useRef(0)
 
   const clashApiBase = useMemo(() => '/api/clash', [])
 
   const fetchProxies = useCallback(async () => {
+    const id = ++requestId.current
     try {
       const response = await fetch(`${clashApiBase}/proxies`)
       const payload = await response.json()
-      setProxies(payload.proxies || {})
+      if (id === requestId.current) setProxies(payload.proxies || {})
     } catch {
-      setProxies({})
+      if (id === requestId.current) setProxies({})
     }
   }, [clashApiBase])
+
+  const selectProxy = useCallback((group, name) => {
+    // A poll started before the PUT may still report the previous selection.
+    requestId.current++
+    setProxies((previous) => previous[group]
+      ? { ...previous, [group]: { ...previous[group], now: name } }
+      : previous)
+  }, [])
 
   const selectorGroups = useMemo(() => {
     const groups = {}
@@ -396,7 +407,7 @@ export function useProxies(status) {
     }
   }, [status.running])
 
-  return { proxies, setProxies, fetchProxies, selectorGroups, primaryGroupName, primaryGroup }
+  return { proxies, setProxies, fetchProxies, selectProxy, selectorGroups, primaryGroupName, primaryGroup }
 }
 
 export function useTraffic(status) {
@@ -548,11 +559,19 @@ export function useDelays() {
     readStoredResults(DELAY_RESULTS_STORAGE_KEY, isValidDelay)
   ))
   const [testingNodes, setTestingNodes] = useState({})
-  const [testingGroup, setTestingGroup] = useState('')
+  const [progress, setProgress] = useState(null)
 
   useEffect(() => {
     storeResults(DELAY_RESULTS_STORAGE_KEY, delays)
   }, [delays])
+
+  const finishNode = useCallback((nodeName) => {
+    setTestingNodes((prev) => {
+      const next = { ...prev }
+      delete next[nodeName]
+      return next
+    })
+  }, [])
 
   const testDelay = useCallback(async (clashApiBase, nodeName) => {
     setTestingNodes((prev) => ({ ...prev, [nodeName]: true }))
@@ -567,21 +586,29 @@ export function useDelays() {
     } catch {
       setDelays((prev) => ({ ...prev, [nodeName]: -1 }))
     } finally {
-      setTestingNodes((prev) => {
-        const next = { ...prev }
-        delete next[nodeName]
-        return next
-      })
+      finishNode(nodeName)
     }
-  }, [])
+  }, [finishNode])
 
-  const testGroupDelays = useCallback(async (clashApiBase, groupName, nodeNames) => {
-    setTestingGroup(groupName)
-    await Promise.all([...new Set(nodeNames)].map((name) => testDelay(clashApiBase, name)))
-    setTestingGroup('')
-  }, [testDelay])
+  const testGroupDelays = useCallback(async (names, signal) => {
+    const members = [...new Set(names)]
+    setTestingNodes(Object.fromEntries(members.map((name) => [name, true])))
+    setProgress({ count: 0, total: members.length })
+    try {
+      return await readDelays(members, signal, (count, total, name, delay) => {
+        setProgress({ count, total })
+        if (name !== undefined) {
+          setDelays((previous) => ({ ...previous, [name]: delay ?? -1 }))
+          finishNode(name)
+        }
+      })
+    } finally {
+      setTestingNodes({})
+      setProgress(null)
+    }
+  }, [finishNode])
 
-  return { delays, testingNodes, testingGroup, testDelay, testGroupDelays }
+  return { delays, testingNodes, progress, testDelay, testGroupDelays }
 }
 
 export function useConnectivity() {

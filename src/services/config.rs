@@ -184,6 +184,9 @@ async fn apply_no_node_config(
     previous_sub_nodes: &SubNodeStore,
     stop_runtime: bool,
 ) -> AppResult<()> {
+    if !config_has_no_nodes(old_config) {
+        super::runtime::mark_setup_complete(state).await;
+    }
     let mut retained_sub_nodes = previous_sub_nodes.clone();
     retained_sub_nodes.retain_urls(&new_config.subs);
     if retained_sub_nodes != *previous_sub_nodes {

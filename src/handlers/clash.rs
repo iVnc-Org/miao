@@ -10,15 +10,20 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Arc;
+use std::{
+    future::Future,
+    sync::{atomic::Ordering, Arc},
+};
 use tokio_tungstenite::{connect_async, tungstenite::Message as TungsteniteMessage};
 use tracing::warn;
 
 use crate::models::LastProxy;
-use crate::services::proxy::save_last_proxy;
+use crate::services::{
+    failover::{fetch_group, Timings, CONTROLLER_BASE},
+    proxy::{load_last_proxy, save_last_proxy},
+};
 use crate::state::AppState;
 
-const CLASH_API_BASE: &str = "http://127.0.0.1:6262";
 const CLASH_WS_BASE: &str = "ws://127.0.0.1:6262";
 
 #[derive(Deserialize)]
@@ -47,13 +52,12 @@ fn clash_error(status: StatusCode, message: impl Into<String>) -> Response<Body>
 }
 
 async fn clash_request(
-    state: Arc<AppState>,
+    state: &AppState,
     method: Method,
-    path: &str,
+    url: &str,
     body: Option<serde_json::Value>,
 ) -> Response<Body> {
-    let url = format!("{CLASH_API_BASE}{path}");
-    let mut request = state.http_client.request(method, &url);
+    let mut request = state.http_client.request(method, url);
     if let Some(body) = body {
         request = request.json(&body);
     }
@@ -87,7 +91,13 @@ async fn clash_request(
 }
 
 pub async fn get_proxies(State(state): State<Arc<AppState>>) -> Response<Body> {
-    clash_request(state, Method::GET, "/proxies", None).await
+    clash_request(
+        &state,
+        Method::GET,
+        &format!("{CONTROLLER_BASE}/proxies"),
+        None,
+    )
+    .await
 }
 
 pub async fn switch_proxy(
@@ -95,21 +105,60 @@ pub async fn switch_proxy(
     Path(group): Path<String>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
 ) -> Response<Body> {
-    state
-        .startup_cancelled
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    switch_proxy_at(
+        &state,
+        CONTROLLER_BASE,
+        group,
+        body,
+        load_last_proxy(),
+        |proxy| async move { save_last_proxy(&proxy).await },
+    )
+    .await
+}
+
+async fn switch_proxy_at<F>(
+    state: &AppState,
+    base: &str,
+    group: String,
+    mut body: serde_json::Value,
+    saved: impl Future<Output = Option<LastProxy>>,
+    save: impl FnOnce(LastProxy) -> F,
+) -> Response<Body>
+where
+    F: Future<Output = crate::error::AppResult<()>>,
+{
+    let condition = body
+        .as_object_mut()
+        .and_then(|obj| obj.remove("if_unchanged"));
+    if condition.is_none() {
+        state.startup_cancelled.store(true, Ordering::SeqCst);
+    }
     let _config_update = state.config_update.lock().await;
     let selected_name = selected_proxy_name(&body).map(str::to_string);
-    let path = format!("/proxies/{}", urlencoding::encode(&group));
-    let response = clash_request(state.clone(), Method::PUT, &path, Some(body)).await;
+    let url = format!("{base}/proxies/{}", urlencoding::encode(&group));
+    if let Some(expected) = &condition {
+        let Some(selector) = fetch_group(&state.http_client, &url, &Timings::default()).await
+        else {
+            return clash_error(StatusCode::BAD_GATEWAY, "Failed to read proxy selector");
+        };
+        let saved = saved
+            .await
+            .filter(|proxy| proxy.group == group)
+            .map(|proxy| proxy.name);
+        if expected.get("now").and_then(|value| value.as_str()) != Some(&selector.now)
+            || expected.get("saved") != Some(&json!(saved))
+        {
+            return clash_error(StatusCode::CONFLICT, "Proxy selection changed");
+        }
+    }
+    let response = clash_request(state, Method::PUT, &url, Some(body)).await;
 
     if response.status().is_success() {
         if let Some(name) = selected_name {
-            let proxy = LastProxy {
-                group: group.clone(),
-                name,
-            };
-            if let Err(err) = save_last_proxy(&proxy).await {
+            if condition.is_some_and(|expected| expected["now"] != name) {
+                state.startup_cancelled.store(true, Ordering::SeqCst);
+            }
+            if let Err(err) = save(LastProxy { group, name }).await {
                 warn!("failed to save selected proxy: {}", err);
             }
         }
@@ -129,12 +178,12 @@ pub async fn test_proxy_delay(
 ) -> Response<Body> {
     let timeout = query.timeout.unwrap_or(3000);
     let path = format!(
-        "/proxies/{}/delay?timeout={}&url={}",
+        "{CONTROLLER_BASE}/proxies/{}/delay?timeout={}&url={}",
         urlencoding::encode(&name),
         timeout,
         urlencoding::encode(query.test_url())
     );
-    clash_request(state, Method::GET, &path, None).await
+    clash_request(&state, Method::GET, &path, None).await
 }
 
 pub async fn traffic_ws(
@@ -223,6 +272,112 @@ async fn proxy_traffic_ws(client_socket: WebSocket, upstream_url: &str) {
 mod tests {
     use super::selected_proxy_name;
     use serde_json::json;
+
+    use axum::{http::StatusCode, routing::get, Json, Router};
+    use serde_json::Value;
+    use std::sync::atomic::Ordering;
+
+    async fn check_switch(body: Value, saved: Option<&str>, expected: StatusCode) {
+        let state = crate::test_support::app_state(Default::default());
+        let (tx, mut puts) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/proxies/proxy",
+            get(|| async { Json(json!({"now":"a","all":["a","b"]})) }).put(
+                move |Json(value): Json<Value>| async move {
+                    let valid = value["name"] == "b";
+                    tx.send(value).unwrap();
+                    if valid {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let conditional = body.get("if_unchanged").is_some();
+        let mut persisted = None;
+        let response = super::switch_proxy_at(
+            &state,
+            &base,
+            "proxy".into(),
+            body.clone(),
+            async {
+                assert!(conditional && state.config_update.try_lock().is_err());
+                saved.map(|name| crate::models::LastProxy {
+                    group: "proxy".into(),
+                    name: name.into(),
+                })
+            },
+            |proxy| {
+                persisted = Some((proxy.group, proxy.name));
+                std::future::ready(Ok(()))
+            },
+        )
+        .await;
+        assert_eq!(response.status(), expected);
+        if expected != StatusCode::CONFLICT {
+            assert_eq!(puts.try_recv().unwrap(), json!({"name":body["name"]}));
+        }
+        assert!(puts.try_recv().is_err());
+        assert_eq!(
+            persisted,
+            expected.is_success().then(|| ("proxy".into(), "b".into()))
+        );
+        assert_eq!(
+            state.startup_cancelled.load(Ordering::SeqCst),
+            !conditional || expected.is_success()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn matching_selection_switches_and_saves_without_forwarding_condition() {
+        check_switch(
+            json!({"name":"b","if_unchanged":{"now":"a","saved":null}}),
+            None,
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn changed_current_member_rejects_the_switch() {
+        check_switch(
+            json!({"name":"b","if_unchanged":{"now":"c","saved":null}}),
+            None,
+            StatusCode::CONFLICT,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn newly_saved_choice_rejects_the_switch_even_if_now_is_unchanged() {
+        check_switch(
+            json!({"name":"b","if_unchanged":{"now":"a","saved":null}}),
+            Some("a"),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rejected_conditional_put_does_not_cancel_startup() {
+        check_switch(
+            json!({"name":"missing","if_unchanged":{"now":"a","saved":"a"}}),
+            Some("a"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unconditional_switch_ignores_saved_choice_and_cancels_startup() {
+        check_switch(json!({"name":"b"}), Some("a"), StatusCode::NO_CONTENT).await;
+        check_switch(json!({"name":"missing"}), None, StatusCode::BAD_REQUEST).await;
+    }
 
     #[test]
     fn delay_tests_only_forward_https_targets() {

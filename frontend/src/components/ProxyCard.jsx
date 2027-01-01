@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, useLayoutEffect, useRef, useState } from 'react'
 import { Radio, Zap, LoaderCircle, Plus } from 'lucide-react'
 import { Button, SectionCard } from './ui.jsx'
 import {
@@ -14,6 +14,7 @@ const ProxyTile = memo(function ProxyTile({
   delay,
   isActive,
   isTesting,
+  testingAll,
   disabled,
   onSwitchProxy,
   onTestDelay,
@@ -27,15 +28,15 @@ const ProxyTile = memo(function ProxyTile({
       role="button"
       tabIndex={disabled ? -1 : 0}
       aria-disabled={disabled}
-      onClick={() => !disabled && !isTesting && onSwitchProxy(group, nodeName)}
+      onClick={() => !disabled && onSwitchProxy(group, nodeName)}
       onKeyDown={(event) => {
-        if (!disabled && !isTesting && (event.key === 'Enter' || event.key === ' ')) {
+        if (!disabled && event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
           event.preventDefault()
           onSwitchProxy(group, nodeName)
         }
       }}
     >
-      <div className="proxy-tile-top">
+      <div className="proxy-tile-top" title={nodeName}>
         {isActive
           ? <div className="proxy-tag"><span className="proxy-tag-dot" /><span>{nodeName}</span></div>
           : <span className="proxy-node-name">{nodeName}</span>}
@@ -43,7 +44,7 @@ const ProxyTile = memo(function ProxyTile({
       <button
         className={classNames('proxy-test-chip', getDelayTone(delay))}
         onClick={(event) => { event.stopPropagation(); onTestDelay(nodeName); }}
-        disabled={disabled || isTesting}
+        disabled={disabled || isTesting || testingAll}
       >
         {isTesting
           ? <LoaderCircle size={10} className="spin" />
@@ -61,6 +62,21 @@ function elapsedText(elapsedSecs, t) {
     : t('proxy.elapsedMinutes', { minutes })
 }
 
+const SORT_KEY = 'miao.proxy-sort.v1'
+
+function storedSort() {
+  try {
+    return window.localStorage.getItem(SORT_KEY) === 'delay' ? 'delay' : 'provider'
+  } catch {
+    return 'provider'
+  }
+}
+
+function delayOrder(delay) {
+  if (!Number.isFinite(delay)) return Number.MAX_VALUE
+  return delay < 0 ? Infinity : delay
+}
+
 export function ProxyCard({
   status,
   primaryGroup,
@@ -69,22 +85,56 @@ export function ProxyCard({
   currentNodeMeta,
   delays,
   testingNodes,
-  testingGroup,
+  progress,
+  choosing,
+  setupMessage,
   autoSwitchBusy,
   showToast,
   onTestDelay,
   onTestGroupDelays,
+  onUseFastest,
   onSwitchProxy,
   onToggleAutoSwitch,
   onOpenAddNode
 }) {
   const { t } = useI18n()
-  const currentNodeDelay = primaryGroup?.now ? delays[primaryGroup.now] : undefined
-  const isTestingCurrent = primaryGroup?.now ? testingNodes[primaryGroup.now] : false
+  const [search, setSearch] = useState('')
+  const [sort, setSort] = useState(storedSort)
+  const lastOrder = useRef({ sort, delays })
+  useLayoutEffect(() => {
+    if (!progress) lastOrder.current = { sort, delays }
+  }, [progress, sort, delays])
+
+  const nodes = [...new Set(primaryGroup?.all)]
+  const nodeCount = nodes.length
+  const showTools = nodeCount > 6
+  const words = showTools ? search.toLowerCase().trim().split(/\s+/) : []
+  const visible = nodes.filter((name) => words.every((word) => name.toLowerCase().includes(word)))
+  const order = progress ? lastOrder.current : { sort, delays }
+  if (showTools && order.sort === 'delay') {
+    visible.sort((a, b) => delayOrder(order.delays[a]) - delayOrder(order.delays[b]))
+  }
+
+  const changeSort = (event) => {
+    const next = event.target.value
+    setSort(next)
+    try {
+      window.localStorage.setItem(SORT_KEY, next)
+    } catch {
+      // The selection still works with storage disabled.
+    }
+  }
+  const currentNodeDelay = primaryGroup?.now && Object.hasOwn(delays, primaryGroup.now) ? delays[primaryGroup.now] : undefined
+  const isTestingCurrent = testingNodes[primaryGroup?.now] === true
   const timeoutLabel = t('delay.timeout')
   const health = status.node_health || {}
   const autoSwitch = Boolean(health.auto_switch)
-  const nodeCount = primaryGroup?.all?.length || 0
+  const testDisabled = !interactive || !nodeCount || Boolean(progress || choosing) || Object.keys(testingNodes).length > 0
+  const fastestButton = nodeCount >= 2 && (
+    <Button tone="primary" size="sm" disabled={testDisabled} onClick={onUseFastest}>
+      {t('proxy.useFastest')}
+    </Button>
+  )
   const autoSwitchDisabled = Boolean(autoSwitchBusy)
     || (status.running && !autoSwitch && nodeCount < 2)
   const healthNode = health.node || primaryGroup?.now || ''
@@ -114,23 +164,26 @@ export function ProxyCard({
             <Radio size={14} className="section-icon" />
             <span>{t('proxy.title')}</span>
           </div>
-          <Button
-            tone="secondary"
-            size="sm"
-            icon={<Zap size={12} />}
-            loading={testingGroup === primaryGroupName}
-            disabled={!primaryGroup || !interactive}
-            onClick={() => primaryGroup && onTestGroupDelays(primaryGroupName, primaryGroup.all)}
-          >
-            {t('proxy.testDelay')}
-          </Button>
+          <div className="section-header-actions">
+            <Button
+              tone="secondary"
+              size="sm"
+              icon={<Zap size={12} />}
+              loading={Boolean(progress)}
+              disabled={testDisabled}
+              onClick={() => onTestGroupDelays(primaryGroupName, primaryGroup.all)}
+            >
+              {progress ? t('proxy.progress', progress) : t('proxy.testDelay')}
+            </Button>
+            {fastestButton}
+          </div>
         </div>
       }
     >
       <button
         className="current-node-banner"
         onClick={() => primaryGroup?.now && onTestDelay(primaryGroup.now)}
-        disabled={!interactive || !primaryGroup?.now || Boolean(testingNodes[primaryGroup?.now])}
+        disabled={!interactive || !primaryGroup?.now || isTestingCurrent || Boolean(progress)}
       >
         <div className="banner-icon-wrap"><span className={classNames('banner-dot', unhealthy && 'danger')} /></div>
         <div className="banner-copy">
@@ -152,9 +205,12 @@ export function ProxyCard({
         </div>
       </button>
 
+      {setupMessage && <div className="proxy-setup-note" role="status">{setupMessage}</div>}
+
       {healthMessage && (
         <div className={classNames('node-health-banner', unhealthy && 'danger')} role="status">
-          {healthMessage}
+          <span>{healthMessage}</span>
+          {(health.state === 'all_down' || (health.state === 'down' && !autoSwitch)) && fastestButton}
         </div>
       )}
 
@@ -181,16 +237,34 @@ export function ProxyCard({
         <p id="auto-switch-help" className="auto-switch-help">{t('proxy.autoSwitchHelp')}</p>
       </div>
 
+      {showTools && (
+        <div className="proxy-tools">
+          <input
+            type="search"
+            aria-label={t('proxy.search')}
+            placeholder={t('proxy.search')}
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+          />
+          <span aria-live="polite">{visible.length} / {nodeCount}</span>
+          <select aria-label={t('proxy.sort')} value={sort} onChange={changeSort}>
+            <option value="provider">{t('proxy.providerOrder')}</option>
+            <option value="delay">{t('proxy.delay')}</option>
+          </select>
+        </div>
+      )}
+
       <div className="proxy-grid-wrap">
-        {primaryGroup ? (
+        {primaryGroup && visible.length ? (
           <div className="proxy-grid">
-            {primaryGroup.all.map((nodeName) => (
+            {visible.map((nodeName) => (
               <ProxyTile
                 key={nodeName}
                 nodeName={nodeName}
-                delay={delays[nodeName]}
+                delay={Object.hasOwn(delays, nodeName) ? delays[nodeName] : undefined}
                 isActive={primaryGroup.now === nodeName}
-                isTesting={Boolean(testingNodes[nodeName])}
+                isTesting={testingNodes[nodeName] === true}
+                testingAll={Boolean(progress)}
                 disabled={!interactive}
                 group={primaryGroupName}
                 onSwitchProxy={onSwitchProxy}
@@ -204,7 +278,7 @@ export function ProxyCard({
               <span>{t('proxy.addNode')}</span>
             </button>
           </div>
-        ) : <div className="empty-block">{t('proxy.empty')}</div>}
+        ) : <div className="empty-block">{t(showTools ? 'proxy.noMatches' : 'proxy.empty')}</div>}
       </div>
     </SectionCard>
   )
