@@ -603,7 +603,7 @@ async fn activate(state: &Arc<AppState>, mode: ProxyMode, tag: Option<&str>) -> 
         if old_running {
             stop_sing_internal(state).await?;
         }
-        start_sing_internal(state).await?;
+        super::singbox::start_sing_with_mode(state, candidate.mode).await?;
         if let Some(tag) = tag {
             select(state, tag).await?;
             verify_main(&candidate).await?;

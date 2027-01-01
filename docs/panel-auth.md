@@ -53,6 +53,8 @@ CLI 和网页使用相同的配置路径规则。多实例通过 `--config` 区�
 - `POST /api/auth/login`：普通模式使用 JSON `{ "password": "…" }`，免密码模式可用 `{}`；需匹配 Host 的 Origin。
 - `POST /api/auth/logout`：会话 Cookie、Origin、`X-Miao-CSRF`。
 - `PUT /api/auth/password`：同上，JSON `{ "current_password": "…", "new_password": "…" }`。
+- `GET /api/programs?names=curl,ssh` 需要会话 Cookie，返回最近联网的程序和草稿名称提示，最多 64 个名称，每个最多 255 字节。
+- `GET /api/clash/connections` 需要会话 Cookie，返回当前连接。`DELETE /api/clash/connections/{id}` 关闭单条连接，`DELETE /api/clash/connections` 关闭全部连接，两者还需同源 Origin 和 `X-Miao-CSRF`。
 - `POST /api/delays` 需要会话 Cookie、Origin 和 `X-Miao-CSRF`。可传 `{"names":["节点名"]}` 仅测试列表中的代理组成员，无请求体或省略 `names` 时测试全部成员。以 NDJSON 流返回当前选择、本次测试的节点总数和各节点延迟，正常结束时返回 `{"done":true}`。
 
 其他管理 API 均需 Cookie；写操作另带 Origin 和 `X-Miao-CSRF`。认证响应和管理响应禁止缓存。密码不通过任何 API 返回。旧 `MIAO_VPS_TOKEN` 已无作用，浏览器旧 VPS 令牌记录会清理。

@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { API_HEADERS } from '../utils.js'
+import { useI18n } from '../i18n.jsx'
 import { useWebSocket } from './useWebSocket.js'
 import { readDelays } from './delayStream.js'
 
@@ -437,10 +438,12 @@ export function useTraffic(status) {
 }
 
 export function useConnections(status, clashApiBase) {
+  const { t } = useI18n()
   const [connectionsInfo, setConnectionsInfo] = useState({ uploadTotal: 0, downloadTotal: 0, connections: [] })
   const [connectionsLoading, setConnectionsLoading] = useState(false)
   const [connectionsError, setConnectionsError] = useState('')
   const lastConnectionsRef = useRef({ at: 0, connections: new Map() })
+  const latest = useRef(0)
 
   const fetchConnections = useCallback(async () => {
     if (!status.running) {
@@ -449,14 +452,16 @@ export function useConnections(status, clashApiBase) {
       return null
     }
 
+    const request = ++latest.current
     setConnectionsLoading(true)
     try {
       const response = await fetch(`${clashApiBase}/connections`)
       if (!response.ok) {
-        const details = (await response.text()).trim()
-        throw new Error(details || `Failed to load connections (${response.status})`)
+        if (latest.current === request) setConnectionsError(t('connections.fetchFailedStatus', { status: response.status }))
+        return null
       }
       const payload = await response.json()
+      if (latest.current !== request) return null
       const connections = Array.isArray(payload.connections) ? payload.connections : []
       const now = Date.now()
       const previous = lastConnectionsRef.current
@@ -482,16 +487,17 @@ export function useConnections(status, clashApiBase) {
       })
       setConnectionsError('')
       return payload
-    } catch (error) {
-      setConnectionsError(error.message || 'Failed to load connections')
+    } catch {
+      if (latest.current === request) setConnectionsError(t('connections.fetchFailed'))
       return null
     } finally {
-      setConnectionsLoading(false)
+      if (latest.current === request) setConnectionsLoading(false)
     }
-  }, [clashApiBase, status.running])
+  }, [clashApiBase, status.running, t])
 
   useEffect(() => {
     if (!status.running) {
+      latest.current++
       setConnectionsInfo({ uploadTotal: 0, downloadTotal: 0, connections: [] })
       setConnectionsError('')
       setConnectionsLoading(false)
@@ -499,31 +505,20 @@ export function useConnections(status, clashApiBase) {
     }
   }, [status.running])
 
-  const closeConnection = useCallback(async (id) => {
-    const response = await fetch(`${clashApiBase}/connections/${encodeURIComponent(id)}`, { method: 'DELETE' })
-    if (!response.ok) {
-      const details = (await response.text()).trim()
-      throw new Error(details || `Failed to close connection (${response.status})`)
-    }
+  const close = useCallback(async (suffix, failure) => {
+    const response = await fetch(`${clashApiBase}/connections${suffix}`, { method: 'DELETE' }).catch(() => null)
+    if (!response) throw new Error(t(failure))
+    if (!response.ok) throw new Error(t(`${failure}Status`, { status: response.status }))
     await fetchConnections()
-  }, [clashApiBase, fetchConnections])
-
-  const closeAllConnections = useCallback(async () => {
-    const response = await fetch(`${clashApiBase}/connections`, { method: 'DELETE' })
-    if (!response.ok) {
-      const details = (await response.text()).trim()
-      throw new Error(details || `Failed to close all connections (${response.status})`)
-    }
-    await fetchConnections()
-  }, [clashApiBase, fetchConnections])
+  }, [clashApiBase, fetchConnections, t])
 
   return {
     connectionsInfo,
     connectionsLoading,
     connectionsError,
     fetchConnections,
-    closeConnection,
-    closeAllConnections,
+    closeConnection: (id) => close(`/${encodeURIComponent(id)}`, 'connections.closeFailed'),
+    closeAllConnections: () => close('', 'connections.closeAllFailed'),
   }
 }
 

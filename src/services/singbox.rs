@@ -16,8 +16,10 @@ use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 use tokio::time::{sleep, Duration};
 use tracing::info;
 
+use super::programs;
 use super::routing::{self, EffectiveRouting, RuntimePhase};
 use crate::error::{AppError, AppResult};
+use crate::models::ProxyMode;
 use crate::state::{AppState, SingBoxProcess};
 
 #[cfg(target_arch = "x86_64")]
@@ -190,9 +192,12 @@ impl ChildOutput {
     }
 }
 
-fn capture_child_output(child: &mut tokio::process::Child) -> Arc<ChildOutput> {
+fn capture_child_output(
+    child: &mut tokio::process::Child,
+    observer: Option<programs::Sender>,
+) -> Arc<ChildOutput> {
     let output = Arc::new(ChildOutput::default());
-    let (sender, mut receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<bytes::Bytes>(32);
     tokio::spawn(async move {
         let mut destination = io::stderr();
         while let Some(bytes) = receiver.recv().await {
@@ -202,32 +207,56 @@ fn capture_child_output(child: &mut tokio::process::Child) -> Arc<ChildOutput> {
     fn capture(
         reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
         output: Arc<ChildOutput>,
-        sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+        sender: tokio::sync::mpsc::Sender<bytes::Bytes>,
+        observer: Option<programs::Sender>,
+        stderr: bool,
     ) {
         tokio::spawn(async move {
             let mut reader = reader;
             let mut bytes = [0u8; 4096];
+            let mut gap = false;
             loop {
                 match reader.read(&mut bytes).await {
                     Ok(0) | Err(_) => break,
                     Ok(count) => {
                         output.append(&bytes[..count]);
-                        let _ = sender.try_send(bytes[..count].to_vec());
+                        let bytes = bytes::Bytes::copy_from_slice(&bytes[..count]);
+                        if let Some(tx) = &observer {
+                            gap = tx
+                                .try_send(programs::Chunk {
+                                    stderr,
+                                    gap,
+                                    bytes: bytes.clone(),
+                                })
+                                .is_err();
+                        }
+                        let _ = sender.try_send(bytes);
                     }
                 }
             }
         });
     }
     if let Some(stdout) = child.stdout.take() {
-        capture(stdout, output.clone(), sender.clone());
+        capture(
+            stdout,
+            output.clone(),
+            sender.clone(),
+            observer.clone(),
+            false,
+        );
     }
     if let Some(stderr) = child.stderr.take() {
-        capture(stderr, output.clone(), sender);
+        capture(stderr, output.clone(), sender, observer, true);
     }
     output
 }
 
 pub async fn start_sing_internal(state: &Arc<AppState>) -> AppResult<()> {
+    let mode = state.config.read().await.mode;
+    start_sing_with_mode(state, mode).await
+}
+
+pub(super) async fn start_sing_with_mode(state: &Arc<AppState>, mode: ProxyMode) -> AppResult<()> {
     let _lifecycle = state.sing_lifecycle.lock().await;
     let _ = extract_sing_box()?;
     if sing_box_is_running(state).await {
@@ -322,7 +351,7 @@ pub async fn start_sing_internal(state: &Arc<AppState>) -> AppResult<()> {
             let pid = child
                 .id()
                 .ok_or_else(|| AppError::message("sing-box PID unavailable"))?;
-            let output = capture_child_output(&mut child);
+            let output = capture_child_output(&mut child, state.programs.start(mode));
             *state.sing_process.lock().await = Some(SingBoxProcess {
                 child,
                 pid,
@@ -412,9 +441,11 @@ pub async fn start_sing_internal(state: &Arc<AppState>) -> AppResult<()> {
     result
 }
 
-fn strip_ansi(text: &str) -> String {
-    let ansi = regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid ANSI regex");
-    ansi.replace_all(text, "").into_owned()
+pub(super) fn strip_ansi(text: &str) -> std::borrow::Cow<'_, str> {
+    static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid ANSI regex")
+    });
+    ANSI.replace_all(text, "")
 }
 
 fn useful_core_line(output: &str, include_error: bool) -> Option<String> {

@@ -26,9 +26,9 @@ afterEach(() => {
   window.history.replaceState(null, '', '/')
 })
 
-async function panel({ setup, running = true, members = nodes, pending } = {}) {
+async function panel({ setup, running = true, members = nodes, pending, phone = false } = {}) {
   vi.useFakeTimers()
-  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  vi.stubGlobal('matchMedia', (query) => ({ matches: phone && query.includes('max-width'), addEventListener() {}, removeEventListener() {} }))
   vi.stubGlobal('WebSocket', class { close() {} })
   const api = {
     status: { running, mode: 'global', pid: running ? 11 : null },
@@ -59,6 +59,14 @@ async function panel({ setup, running = true, members = nodes, pending } = {}) {
     if (url === '/api/clash/proxies') {
       if (api.proxyError) throw new Error('Controller unavailable')
       return Response.json({ proxies: { proxy: { type: 'Selector', all: api.members, now: api.current } } })
+    }
+    if (url.startsWith('/api/clash/connections')) {
+      if (api.connectionsError) return new Response('Internal controller error', { status: 502 })
+      if (opts.method === 'DELETE') {
+        api.connections = api.connections.filter(({ id }) => url !== '/api/clash/connections' && !url.endsWith(encodeURIComponent(id)))
+        return new Response(null, { status: 204 })
+      }
+      return Response.json({ uploadTotal: 123, downloadTotal: 456, connections: api.connections })
     }
     if (opts.method === 'POST' && ['/api/subs', '/api/subs/content'].includes(url)) {
       if (!api.starting) api.status = { ...api.status, running: true, pid: 11 }
@@ -364,4 +372,71 @@ it('never starts a test for an ordinary subscription response', async () => {
   await poll()
   await poll()
   expect(api.writes).toEqual([['POST', '/api/subs', { url: 'https://example.org/sub' }]])
+})
+
+it.each([false, true])('places the process setup card first in the right column (phone=%s)', async (phone) => {
+  const api = await panel({ phone })
+  await act(async () => click('进程代理'))
+  const card = screen.getByLabelText('进程/命令名').closest('section')
+  expect(document.querySelector('.right-column').firstElementChild).toBe(card)
+  expect(screen.getByText('请先填写进程名单并保存')).toBeVisible()
+  expect(api.writes).toEqual([])
+})
+
+it('opens live connections on a phone, filters and sorts them, and closes one or all', async () => {
+  const api = await panel({ phone: true })
+  api.connections = [
+    {
+      id: 'a/b ?#', upload: 30, download: 50, chains: ['node1', 'proxy'],
+      metadata: { network: 'tcp', host: 'example.com', destinationPort: '443', sourceIP: '192.0.2.1', processPath: '/usr/bin/curl (root)' },
+    },
+    {
+      id: 'two', upload: 40, download: 60, chains: ['direct'],
+      metadata: { network: 'udp', destinationIP: '203.0.113.5', destinationPort: '80', sourceIP: '192.0.2.2', processPath: '/opt/chrome (deleted) (user)' },
+    },
+  ]
+  await act(async () => fireEvent.click(screen.getByTitle('查看连接统计')))
+  expect(screen.getByText('连接统计')).toBeVisible()
+  expect(screen.getByText(/^curl ·/)).toBeVisible()
+  expect(screen.getByText(/^chrome ·/)).toBeVisible()
+  expect(screen.getByText('proxy → node1')).toBeVisible()
+  const sort = screen.getByLabelText('排序依据')
+  fireEvent.change(sort, { target: { value: 'download' } })
+  expect(screen.getAllByText(/^(curl|chrome) ·/)[0]).toHaveTextContent('chrome')
+  const filter = screen.getByLabelText('来源')
+  fireEvent.change(filter, { target: { value: '192.0.2.1' } })
+  expect(screen.queryByText(/^chrome ·/)).toBeNull()
+  fireEvent.change(filter, { target: { value: '' } })
+  const search = screen.getByPlaceholderText('搜索目标、来源、规则、出口、进程')
+  fireEvent.change(search, { target: { value: 'CURL' } })
+  expect(screen.queryByText('203.0.113.5:80')).toBeNull()
+  fireEvent.click(screen.getByText('example.com:443'))
+  expect(screen.getByText('/usr/bin/curl (root)')).toBeVisible()
+  expect(screen.getByText('curl')).toBeVisible()
+  await act(async () => fireEvent.click(screen.getByTitle('关闭连接')))
+  expect(screen.queryByText('example.com:443')).toBeNull()
+  fireEvent.change(search, { target: { value: '' } })
+  expect(screen.getByText('203.0.113.5:80')).toBeVisible()
+  await act(async () => fireEvent.click(screen.getByTitle('关闭全部连接')))
+  expect(screen.queryByText('203.0.113.5:80')).toBeNull()
+  expect(api.writes).toEqual([
+    ['DELETE', '/api/clash/connections/a%2Fb%20%3F%23', undefined],
+    ['DELETE', '/api/clash/connections', undefined],
+  ])
+})
+
+it('uses translated connection errors for controller failures', async () => {
+  const api = await panel()
+  api.connectionsError = true
+  await act(async () => fireEvent.click(screen.getByTitle('查看连接统计')))
+  expect(screen.getByText('连接统计获取失败 (502)')).toBeVisible()
+  api.connectionsError = false
+  api.connections = [{ id: 'one', metadata: { processPath: '/usr/bin/curl (root)' } }]
+  await poll()
+  api.connectionsError = true
+  await act(async () => fireEvent.click(screen.getByTitle('关闭连接')))
+  await act(async () => fireEvent.click(screen.getByTitle('关闭全部连接')))
+  expect(screen.getByText('关闭连接失败 (502)')).toBeVisible()
+  expect(screen.getByText('关闭全部连接失败 (502)')).toBeVisible()
+  expect(screen.queryByText(/Internal controller error/)).toBeNull()
 })
