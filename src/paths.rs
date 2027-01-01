@@ -132,7 +132,7 @@ pub fn resolve_config_path_with(explicit: Option<PathBuf>) -> AppResult<ConfigPa
     ))
 }
 
-fn resolve_config_path_from_parts(
+pub(crate) fn resolve_config_path_from_parts(
     exe_dir_config_exists: bool,
     exe_dir_config: Option<PathBuf>,
     home_config_exists: bool,

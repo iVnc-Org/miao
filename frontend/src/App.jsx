@@ -25,6 +25,7 @@ import {
   useToast,
   useApi,
   useStatus,
+  useAutostart,
   useSubs,
   useNodes,
   useNodeInventory,
@@ -91,6 +92,7 @@ export default function App() {
   const { toasts, showToast } = useToast()
   const { apiCall } = useApi({ loadingAction, setLoadingAction })
   const { status, fetchStatus } = useStatus()
+  const { autostart, fetchAutostart, toggleAutostart } = useAutostart(apiCall)
   const { subs, fetchSubs } = useSubs()
   const { nodes, fetchNodes } = useNodes()
   const { nodeInventory, setNodeInventory, fetchNodeInventory } = useNodeInventory()
@@ -200,6 +202,7 @@ export default function App() {
   useEffect(() => {
     Promise.all([
       fetchStatus(),
+      fetchAutostart(),
       fetchSubs(),
       fetchNodes(),
       fetchNodeInventory(),
@@ -833,6 +836,9 @@ export default function App() {
           onRetryNow={handleStartService}
           onSetMode={handleSetMode}
           onOpenConnections={handleOpenConnections}
+          autostart={autostart}
+          onToggleAutostart={toggleAutostart}
+          showToast={showToast}
         />
 
         <div className="content-grid">

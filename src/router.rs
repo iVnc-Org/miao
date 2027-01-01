@@ -31,6 +31,11 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/favicon.svg", get(serve_favicon))
         .route("/api/status", get(get_status))
         .route(
+            "/api/autostart",
+            get(crate::handlers::autostart::get_autostart)
+                .put(crate::handlers::autostart::put_autostart),
+        )
+        .route(
             "/api/tun",
             get(crate::handlers::tun::get).put(crate::handlers::tun::set),
         )
@@ -575,5 +580,45 @@ mod tests {
         let json = response_json(response).await;
         assert_eq!(json["success"], false);
         assert_eq!(json["message"], "Node not found");
+    }
+    #[tokio::test]
+    async fn autostart_api_reports_shape_and_refuses_embedded_writes() {
+        let state = crate::test_support::app_state(crate::models::Config::default());
+        state
+            .autostart
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .embedded = true;
+        let app = crate::test_support::authenticated_router(state).await;
+
+        let response = app
+            .clone()
+            .oneshot(crate::test_support::empty_request("GET", "/api/autostart"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = crate::test_support::response_json(response).await;
+        let data = &body["data"];
+        assert!(data.get("supported").is_some());
+        assert!(data.get("init").is_some());
+        assert!(data.get("state").is_some());
+        assert!(data.get("running_as_service").is_some());
+        assert!(data.get("writable_by_others").is_some());
+        assert!(data.get("file").is_some());
+        assert!(data.get("reason").is_some());
+        assert_eq!(data["reason"]["code"], "AUTOSTART_EMBEDDED");
+
+        let response = app
+            .oneshot(crate::test_support::json_request(
+                "PUT",
+                "/api/autostart",
+                json!({"enabled": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = crate::test_support::response_json(response).await;
+        assert_eq!(body["success"], false);
+        assert_eq!(body["data"]["code"], "AUTOSTART_EMBEDDED");
     }
 }

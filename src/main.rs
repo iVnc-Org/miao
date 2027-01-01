@@ -44,6 +44,7 @@ struct CliOptions {
     vps_host: Option<String>,
     vps_ssh_port: Option<u16>,
     vps_password: Option<String>,
+    service_command: Option<services::autostart::ServiceCommand>,
 }
 
 impl std::fmt::Debug for CliOptions {
@@ -62,6 +63,9 @@ fn print_help() {
 Usage:
   miao [OPTIONS]
   miao [--config PATH] password set [PASSWORD]
+  miao [--config PATH] service install [--socks-listen ADDR] [--socks-port PORT]
+  miao [--config PATH] service uninstall
+  miao [--config PATH] service status
 
 Without startup options: first run starts the panel only; later runs restore saved state.
 
@@ -183,6 +187,24 @@ where
                         .ok_or_else(|| AppError::message("--password requires a value"))?,
                 );
             }
+            "service" => {
+                if options.service_command.is_some() {
+                    return Err(AppError::message("service 只能指定一次"));
+                }
+                let action = args.next().ok_or_else(|| {
+                    AppError::message("用法：miao service install|uninstall|status")
+                })?;
+                options.service_command = Some(match action.as_str() {
+                    "install" => services::autostart::ServiceCommand::Install,
+                    "uninstall" => services::autostart::ServiceCommand::Uninstall,
+                    "status" => services::autostart::ServiceCommand::Status,
+                    _ => {
+                        return Err(AppError::message(
+                            "用法：miao service install|uninstall|status",
+                        ))
+                    }
+                });
+            }
             "password" => {
                 if options.password_command || args.next().as_deref() != Some("set") {
                     return Err(AppError::message("Usage: miao password set [PASSWORD]"));
@@ -256,6 +278,29 @@ where
         return Err(AppError::message(
             "password set cannot be combined with startup options",
         ));
+    }
+    if let Some(service_command) = options.service_command {
+        if options.password.is_some()
+            || options.password_command
+            || options.no_password
+            || options.no_start
+            || options.mode.is_some()
+            || options.vps_host.is_some()
+            || options.vps_ssh_port.is_some()
+            || options.vps_password.is_some()
+            || options.show_help
+            || options.show_version
+            || options.show_integration_version
+        {
+            return Err(AppError::message("service 不能与其他启动选项同时使用"));
+        }
+        if service_command != services::autostart::ServiceCommand::Install
+            && (options.socks_listen.is_some() || options.socks_port.is_some())
+        {
+            return Err(AppError::message(
+                "只有 service install 可以使用 --socks-listen 和 --socks-port",
+            ));
+        }
     }
     Ok(options)
 }
@@ -409,6 +454,65 @@ fn config_backup_path(path: &std::path::Path) -> std::path::PathBuf {
     backup.into()
 }
 
+async fn startup_config(
+    explicit: Option<std::path::PathBuf>,
+    recover: impl std::future::Future<Output = AppResult<()>>,
+) -> AppResult<(paths::ConfigPathResolution, Config, bool, u16)> {
+    let result = async {
+        info!("Reading configuration...");
+        let resolution = paths::resolve_config_path_with(explicit)?;
+        let config_path = &resolution.path;
+        info!(?config_path, source = ?resolution.source, "Resolved configuration path");
+        let (config, mode_declared) = match tokio::fs::read_to_string(config_path).await {
+            Ok(content) => (
+                serde_yaml::from_str::<Config>(&content)?,
+                config_declares_key(&content, "mode"),
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                info!(
+                    ?config_path,
+                    "No config file found, using in-memory default configuration"
+                );
+                (Config::default(), true)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // A host-provided panel port does not rewrite the user's standalone config.
+        let port = embedding::panel_port(config.port.unwrap_or(DEFAULT_PORT))?;
+        Ok((resolution, config, mode_declared, port))
+    }
+    .await;
+    if result.is_err() {
+        // An unreadable config must not leave the router using stale DNS.
+        if let Err(error) = recover.await {
+            warn!(%error, "Failed to recover stale DNS after configuration error");
+        }
+    }
+    result
+}
+
+async fn panel_bind_failure(
+    error: std::io::Error,
+    embedded: bool,
+    probe: impl std::future::Future<Output = services::autostart::PanelProbe>,
+    recover: impl std::future::Future<Output = AppResult<()>>,
+) -> AppResult<(String, i32)> {
+    let result = if !embedded && error.kind() == std::io::ErrorKind::AddrInUse {
+        let owner = probe.await;
+        let decision = services::autostart::port_owner_decision(&owner);
+        if matches!(owner, services::autostart::PanelProbe::Miao { .. }) {
+            return Ok(decision);
+        }
+        Ok(decision)
+    } else {
+        Err(error.into())
+    };
+    if let Err(error) = recover.await {
+        warn!(%error, "Failed to recover stale DNS after panel bind error");
+    }
+    result
+}
+
 #[tokio::main]
 async fn main() -> AppResult<()> {
     // 初始化结构化日志
@@ -449,26 +553,67 @@ async fn main() -> AppResult<()> {
         return Ok(());
     }
 
+    if let Some(service_command) = cli_options.service_command {
+        let result = services::autostart::run_service_command(
+            service_command,
+            cli_options.config_path.clone(),
+            cli_options.socks_listen.clone(),
+            cli_options.socks_port,
+        )
+        .await;
+        match result {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("[失败] {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if !Uid::effective().is_root() {
         error!("This application must be run as root");
         std::process::exit(1);
     }
 
     embedding::validate()?;
-    if !cli_options.password_command {
-        services::openwrt_dns::recover_stale(&services::singbox::get_sing_box_home()).await?;
-    }
-    if cli_options.password_command || cli_options.password.is_some() {
+    if cli_options.password_command {
         let password = match &cli_options.password {
             Some(value) => value.clone(),
             None => auth::prompt_password()?,
         };
         let resolution = paths::resolve_config_path_with(cli_options.config_path.clone())?;
         auth::set_password(&resolution.path, &password, None)?;
-        if cli_options.password_command {
-            println!("Panel password updated.");
-            return Ok(());
+        println!("Panel password updated.");
+        return Ok(());
+    }
+
+    let runtime_dir = services::singbox::get_sing_box_home();
+    let (config_resolution, mut config, mode_declared, port) = startup_config(
+        cli_options.config_path.clone(),
+        services::openwrt_dns::recover_stale(&runtime_dir),
+    )
+    .await?;
+    let config_path = config_resolution.path;
+    let embedded = embedding::enabled();
+    let listen = if embedded { "127.0.0.1" } else { "0.0.0.0" };
+    let listener = match tokio::net::TcpListener::bind((listen, port)).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            let (message, code) = panel_bind_failure(
+                error,
+                embedded,
+                services::autostart::probe_panel(port),
+                services::openwrt_dns::recover_stale(&runtime_dir),
+            )
+            .await?;
+            eprintln!("{message}");
+            std::process::exit(code);
         }
+    };
+
+    services::openwrt_dns::recover_stale(&runtime_dir).await?;
+    if let Some(password) = &cli_options.password {
+        auth::set_password(&config_path, password, None)?;
     }
 
     paths::prepare_data_dir().await?;
@@ -480,48 +625,21 @@ async fn main() -> AppResult<()> {
         }
     }
 
-    info!("Reading configuration...");
-    let config_resolution = paths::resolve_config_path_with(cli_options.config_path.clone())?;
-    let config_path = config_resolution.path.clone();
-    info!(
-        config_path = ?config_path,
-        source = ?config_resolution.source,
-        "Resolved configuration path"
-    );
+    let (migrate_mode, mut migration_warning) = migrate_proxy_mode(&mut config, mode_declared);
+    if migrate_mode {
+        let backup_path = config_backup_path(&config_path);
+        tokio::fs::copy(&config_path, &backup_path)
+            .await
+            .map_err(|error| {
+                AppError::context("Failed to back up config before mode migration", error)
+            })?;
+        save_config_to(&config_path, &config).await?;
+        info!(config_path = ?config_path, backup_path = ?backup_path, mode = ?config.mode, "Migrated legacy proxy mode configuration");
+        if let Some(message) = &migration_warning {
+            warn!("{message}");
+        }
+    }
 
-    let (mut config, mut migration_warning): (Config, Option<String>) =
-        match tokio::fs::read_to_string(&config_path).await {
-            Ok(content) => {
-                let mode_declared = config_declares_key(&content, "mode");
-                let mut config: Config = serde_yaml::from_str(&content)?;
-                let (migrated, warning) = migrate_proxy_mode(&mut config, mode_declared);
-                if migrated {
-                    let backup_path = config_backup_path(&config_path);
-                    tokio::fs::copy(&config_path, &backup_path)
-                        .await
-                        .map_err(|error| {
-                            AppError::context(
-                                "Failed to back up config before mode migration",
-                                error,
-                            )
-                        })?;
-                    save_config_to(&config_path, &config).await?;
-                    info!(config_path = ?config_path, backup_path = ?backup_path, mode = ?config.mode, "Migrated legacy proxy mode configuration");
-                    if let Some(message) = &warning {
-                        warn!("{message}");
-                    }
-                }
-                (config, warning)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                info!(
-                    config_path = ?config_path,
-                    "No config file found, using in-memory default configuration"
-                );
-                (Config::default(), None)
-            }
-            Err(e) => return Err(e.into()),
-        };
     apply_cli_overrides(&mut config, &cli_options);
     if let Err(error) = migrate_legacy_subscription_nodes(&config).await {
         warn!(error = %error, "Failed to import subscription nodes from legacy config cache");
@@ -534,8 +652,6 @@ async fn main() -> AppResult<()> {
             None => warning,
         });
     }
-    // A host-provided panel port does not rewrite the user's standalone config.
-    let port = embedding::panel_port(config.port.unwrap_or(DEFAULT_PORT))?;
     let socks_listen = config
         .socks_listen
         .as_deref()
@@ -556,9 +672,23 @@ async fn main() -> AppResult<()> {
     let _ = extract_sing_box()?;
 
     // 初始化应用状态
-    let mut app_state = AppState::with_embedding(config.clone(), config_path, embedding::enabled())
-        .map_err(|e| AppError::context("Failed to create HTTP client", e))?;
+    let mut app_state =
+        AppState::with_embedding(config.clone(), config_path.clone(), embedding::enabled())
+            .map_err(|e| AppError::context("Failed to create HTTP client", e))?;
     app_state.no_password = cli_options.no_password;
+    {
+        let explicit_config = matches!(config_resolution.source, paths::ConfigPathSource::Explicit)
+            .then(|| config_path.clone());
+        let mut autostart = app_state
+            .autostart
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        autostart.set_startup_arguments(
+            explicit_config,
+            cli_options.socks_listen.clone(),
+            cli_options.socks_port,
+        );
+    }
     services::runtime::initialize_wanted_state(&app_state, runtime_report).await;
     let app_state = Arc::new(app_state);
     *app_state.config_warning.lock().await = migration_warning.clone();
@@ -569,12 +699,6 @@ async fn main() -> AppResult<()> {
 
     // Start web server immediately so the panel is accessible during initialization
     let app = router::build_router(app_state.clone());
-    let listen = if app_state.embedded {
-        "127.0.0.1"
-    } else {
-        "0.0.0.0"
-    };
-    let listener = tokio::net::TcpListener::bind((listen, port)).await?;
     info!(port = port, url = %format!("http://localhost:{}", port), "Miao panel started");
 
     // Auto-open browser for onboarding when no subs/nodes configured
@@ -921,5 +1045,153 @@ custom_rules:
         assert!(!migrated);
         assert!(warning.is_none());
         assert_eq!(config.mode, ProxyMode::Process);
+    }
+
+    #[tokio::test]
+    async fn config_errors_attempt_dns_recovery_and_keep_the_original_error() {
+        let root = std::env::temp_dir().join(format!("miao-startup-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let invalid = root.join("config.yaml");
+        std::fs::write(&invalid, "port: [6161]").unwrap();
+        for path in [&root, &invalid] {
+            let mut attempted = false;
+            let result = super::startup_config(Some(path.clone()), async {
+                attempted = true;
+                Err(crate::error::AppError::message("recovery failed"))
+            })
+            .await;
+            assert!(attempted);
+            match result {
+                Err(crate::error::AppError::Io(_)) if path == &root => {}
+                Err(crate::error::AppError::Yaml(_)) if path == &invalid => {}
+                _ => panic!("expected the original configuration error"),
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_conflict_with_miao_skips_dns_recovery() {
+        use crate::services::autostart::PanelProbe;
+
+        for (pid, message) in [
+            (Some(1234), "Miao 已在运行（PID 1234）"),
+            (None, "Miao 已在运行"),
+        ] {
+            let decision = super::panel_bind_failure(
+                std::io::ErrorKind::AddrInUse.into(),
+                false,
+                async { PanelProbe::Miao { pid } },
+                async { panic!("the running Miao owns DNS") },
+            )
+            .await
+            .unwrap();
+            assert_eq!(decision, (message.to_string(), 75));
+        }
+    }
+
+    async fn fake_bind_recovery(finished: &mut bool, fail: bool) -> super::AppResult<()> {
+        tokio::task::yield_now().await;
+        *finished = true;
+        if fail {
+            Err(super::AppError::message("recovery failed"))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn other_port_owners_finish_dns_recovery_before_exit() {
+        use crate::services::autostart::PanelProbe;
+
+        for owner in [PanelProbe::Other, PanelProbe::Unreachable] {
+            for fail in [false, true] {
+                let mut finished = false;
+                let (message, code) = super::panel_bind_failure(
+                    std::io::ErrorKind::AddrInUse.into(),
+                    false,
+                    async { owner.clone() },
+                    fake_bind_recovery(&mut finished, fail),
+                )
+                .await
+                .unwrap();
+                assert!(finished);
+                assert_eq!(code, 1);
+                assert_eq!(
+                    message,
+                    "面板端口已被其他程序占用，请更换端口或停止占用该端口的程序"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_errors_preserve_the_original_io_error_after_dns_recovery() {
+        for (embedded, errno) in [(false, nix::libc::EACCES), (true, nix::libc::EADDRINUSE)] {
+            for fail in [false, true] {
+                let mut finished = false;
+                let result = super::panel_bind_failure(
+                    std::io::Error::from_raw_os_error(errno),
+                    embedded,
+                    async { panic!("unexpected panel probe") },
+                    fake_bind_recovery(&mut finished, fail),
+                )
+                .await;
+                assert!(finished);
+                let Err(super::AppError::Io(error)) = result else {
+                    panic!("expected the original bind error");
+                };
+                assert_eq!(error.raw_os_error(), Some(errno));
+            }
+        }
+    }
+
+    #[test]
+    fn cli_parses_service_commands_and_rejects_forbidden_combinations() {
+        let options = parse_cli_args([
+            "miao",
+            "--config",
+            "/tmp/miao.yaml",
+            "service",
+            "install",
+            "--socks-listen",
+            "127.0.0.1",
+            "--socks-port=1081",
+        ])
+        .unwrap();
+        assert_eq!(
+            options.service_command,
+            Some(crate::services::autostart::ServiceCommand::Install)
+        );
+        assert_eq!(options.socks_listen.as_deref(), Some("127.0.0.1"));
+        assert_eq!(options.socks_port, Some(1081));
+        assert_eq!(
+            parse_cli_args(["miao", "service", "uninstall"])
+                .unwrap()
+                .service_command,
+            Some(crate::services::autostart::ServiceCommand::Uninstall)
+        );
+        assert_eq!(
+            parse_cli_args(["miao", "service", "status"])
+                .unwrap()
+                .service_command,
+            Some(crate::services::autostart::ServiceCommand::Status)
+        );
+        for args in [
+            vec!["miao", "service"],
+            vec!["miao", "service", "restart"],
+            vec!["miao", "service", "install", "--mode", "global"],
+            vec!["miao", "service", "install", "--no-start"],
+            vec!["miao", "service", "install", "--nopasswd"],
+            vec!["miao", "service", "install", "--password=secret"],
+            vec!["miao", "service", "status", "password", "set"],
+            vec!["miao", "--help", "service", "status"],
+            vec!["miao", "service", "install", "--version"],
+            vec!["miao", "service", "install", "--vps-host", "198.51.100.2"],
+            vec!["miao", "service", "uninstall", "--socks-port", "1080"],
+            vec!["miao", "service", "status", "--socks-listen", "127.0.0.1"],
+        ] {
+            assert!(parse_cli_args(args).is_err());
+        }
     }
 }

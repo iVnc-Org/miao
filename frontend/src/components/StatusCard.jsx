@@ -1,6 +1,8 @@
+import { useState } from 'react'
 import {
   ArrowUp,
   ArrowDown,
+  LoaderCircle,
   Globe2,
   ListFilter,
   Power,
@@ -10,6 +12,77 @@ import { Button, SectionCard } from './ui.jsx'
 import { classNames, formatUptime, formatSpeed } from '../utils.js'
 import { useI18n } from '../i18n.jsx'
 
+function autostartReasonText(reason, t, file, fallback) {
+  if (!reason?.code) return reason?.message || fallback
+  if (reason.code.startsWith('AUTOSTART_STEP_')) {
+    return t('autostart.stepFailed', { message: reason.message || fallback })
+  }
+  const key = `autostart.code.${reason.code}`
+  const translated = t(key, { file: reason.file || file })
+  return translated === key ? reason.message || fallback : translated
+}
+
+function AutostartRow({ autostart, onToggle, showToast }) {
+  const { t } = useI18n()
+  const [busy, setBusy] = useState(false)
+  const [turnedOff, setTurnedOff] = useState(false)
+  const { state, reason, file } = autostart
+  const checked = state === 'on' || state === 'other_program'
+  const blocked = !checked && (!autostart.supported || state !== 'off' || Boolean(reason))
+
+  let help = t('autostart.helpOff')
+  if (state === 'other_program') {
+    help = t('autostart.otherProgram')
+  } else if (state === 'on') {
+    if (!autostart.running_as_service) help = t('autostart.nextBoot')
+  } else if (blocked) {
+    const codes = {
+      foreign: 'AUTOSTART_FOREIGN_FILE',
+      modified: 'AUTOSTART_MODIFIED_FILE',
+      external: 'AUTOSTART_EXTERNAL_START',
+      off: 'AUTOSTART_UNSUPPORTED_INIT',
+    }
+    help = autostartReasonText(reason || { code: codes[state] }, t, file, help)
+  } else if (turnedOff) {
+    help = t('autostart.stillRunning')
+  }
+
+  const handleChange = async (event) => {
+    const enabled = event.target.checked
+    setBusy(true)
+    try {
+      await onToggle(enabled)
+      setTurnedOff(!enabled)
+    } catch (error) {
+      showToast?.(autostartReasonText(error.data, t, file, error.message), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="auto-switch-row">
+      <label className="field checkbox-field auto-switch-control">
+        <input
+          type="checkbox"
+          role="switch"
+          checked={checked}
+          disabled={busy || blocked}
+          aria-busy={busy ? true : undefined}
+          aria-describedby="autostart-help"
+          onChange={handleChange}
+        />
+        <span>{t('autostart.label')}</span>
+        {busy && <LoaderCircle size={12} className="spin" aria-hidden="true" />}
+      </label>
+      <p id="autostart-help" className="auto-switch-help">{help}</p>
+      {state === 'on' && autostart.writable_by_others && (
+        <p className="auto-switch-help">{t('autostart.writable')}</p>
+      )}
+    </div>
+  )
+}
+
 export function StatusCard({
   status,
   traffic,
@@ -17,9 +90,13 @@ export function StatusCard({
   onToggleService,
   onRetryNow,
   onSetMode,
-  onOpenConnections
+  onOpenConnections,
+  autostart = null,
+  onToggleAutostart,
+  showToast
 }) {
   const { t } = useI18n()
+
   const recovery = status.recovery || null
   const recoveryWaiting = recovery?.state === 'waiting'
   const recoveryStarting = recovery?.state === 'starting'
@@ -109,8 +186,8 @@ export function StatusCard({
     && typeof recovery?.last_exit_secs === 'number'
     && recovery.last_exit_secs < 24 * 60 * 60
 
-  return (
-    <SectionCard className="status-card" bodyClassName="status-card-body" header={null}>
+  const statusRow = (
+    <div className="status-card-body">
       <div className="status-left-wrap">
         <div className="status-pill-icon"><span className="status-pill-dot" /></div>
         <div className="status-copy">
@@ -205,6 +282,15 @@ export function StatusCard({
       >
         {starting ? t('status.cancelStart') : status.running || recoveryWaiting ? t('status.stop') : t('status.start')}
       </Button>
+    </div>
+  )
+
+  return (
+    <SectionCard className="status-card" bodyClassName="panel-body-tight" header={null}>
+      {statusRow}
+      {autostart && autostart.reason?.code !== 'AUTOSTART_EMBEDDED' && (
+        <AutostartRow autostart={autostart} onToggle={onToggleAutostart} showToast={showToast} />
+      )}
     </SectionCard>
   )
 }

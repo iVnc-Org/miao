@@ -990,6 +990,8 @@ mod tests {
         let state = state();
         let app = crate::router::build_router(state.clone());
         for (method, path) in [
+            ("GET", "/api/autostart"),
+            ("PUT", "/api/autostart"),
             ("GET", "/api/status"),
             ("GET", "/api/nodes"),
             ("GET", "/api/subs"),
@@ -1028,6 +1030,22 @@ mod tests {
         assert!(status["data"].get("revision").is_none());
         set_password(&state.config_path, "first-password", None).unwrap();
         let (cookie, csrf) = sign_in(&app, "first-password").await;
+        let response = app
+            .clone()
+            .oneshot(req(
+                "PUT",
+                "/api/autostart",
+                Some(&cookie),
+                None,
+                serde_json::json!({"enabled": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            crate::test_support::response_json(response).await["message"],
+            "Invalid CSRF token"
+        );
         let r = app
             .clone()
             .oneshot(req(
