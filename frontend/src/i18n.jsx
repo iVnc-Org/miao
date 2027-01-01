@@ -910,7 +910,7 @@ function revealOrigin(event) {
 
 export function revealThemeChange(nextTheme, event, previousTheme) {
   const root = document.documentElement
-  const fromTheme = previousTheme || root.getAttribute('data-theme') || 'dark'
+  const fromTheme = previousTheme || root.getAttribute('data-theme') || 'light'
   clearThemeReveal()
 
   if (prefersReducedMotion() || fromTheme === nextTheme) {
@@ -947,7 +947,7 @@ export function revealThemeChange(nextTheme, event, previousTheme) {
 const PrefsContext = createContext(null)
 
 export function PrefsProvider({ children }) {
-  const [theme, setThemeState] = useState(() => readStored(THEME_STORAGE_KEY, ['dark', 'light']) || 'dark')
+  const [theme, setThemeState] = useState(() => readStored(THEME_STORAGE_KEY, ['dark', 'light']) || 'light')
   const [locale, setLocaleState] = useState(() => readStored(LOCALE_STORAGE_KEY, ['zh', 'en']) || detectLocale())
 
   useEffect(() => {
@@ -955,7 +955,7 @@ export function PrefsProvider({ children }) {
   }, [theme, locale])
 
   const setTheme = useCallback((next, event) => {
-    const value = next === 'light' ? 'light' : 'dark'
+    const value = next === 'dark' ? 'dark' : 'light'
     setThemeState((current) => {
       if (current !== value) revealThemeChange(value, event, current)
       return value
@@ -986,7 +986,7 @@ export function useI18n() {
   const ctx = useContext(PrefsContext)
   if (ctx) return ctx
   return {
-    theme: 'dark',
+    theme: 'light',
     locale: 'zh',
     setTheme: () => {},
     setLocale: () => {},

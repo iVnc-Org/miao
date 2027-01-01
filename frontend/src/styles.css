@@ -43,6 +43,7 @@ html[data-theme='dark'] {
 }
 
 html[data-theme='light'] {
+    color-scheme: only light;
     --bg: #f3f5f7;
     --surface: #ffffff;
     --surface-soft: #f6f7f9;

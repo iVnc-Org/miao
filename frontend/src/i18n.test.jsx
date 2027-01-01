@@ -1,21 +1,48 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import indexHtml from '../index.html?raw'
 import { LOCALE_STORAGE_KEY, PrefsProvider, THEME_STORAGE_KEY, revealThemeChange, translate } from './i18n.jsx'
 import { TopBar } from './components/TopBar.jsx'
 
 beforeEach(() => {
   window.localStorage.clear()
   window.localStorage.setItem(LOCALE_STORAGE_KEY, 'zh')
-  window.localStorage.setItem(THEME_STORAGE_KEY, 'dark')
   document.documentElement.removeAttribute('data-theme')
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   window.localStorage.clear()
 })
 
+function expectInitialTheme(expected) {
+  const page = new DOMParser().parseFromString(indexHtml, 'text/html')
+  const script = page.head.querySelector('script:not([src])')
+  new Function('document', script.textContent)(page)
+  expect(page.documentElement.getAttribute('data-theme')).toBe(expected)
+
+  render(<PrefsProvider />)
+  expect(document.documentElement).toHaveAttribute('data-theme', expected)
+}
+
 describe('i18n and theme prefs', () => {
+  it.each([
+    [null, 'light'],
+    ['dark', 'dark'],
+    ['light', 'light'],
+    ['invalid', 'light'],
+  ])('uses miao.theme=%s consistently before paint and on mount without saving it', (stored, expected) => {
+    if (stored !== null) window.localStorage.setItem(THEME_STORAGE_KEY, stored)
+    expectInitialTheme(expected)
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe(stored)
+  })
+
+  it('uses light before paint and on mount when storage is unreadable', () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('Storage unavailable') })
+    expectInitialTheme('light')
+  })
+
   it('translates the same key in Chinese and English', () => {
     expect(translate('zh', 'pool.configure')).toBe('配置')
     expect(translate('en', 'pool.configure')).toBe('Configure')
@@ -46,6 +73,7 @@ describe('i18n and theme prefs', () => {
   })
 
   it('persists theme and locale from the top bar', async () => {
+    window.localStorage.setItem(THEME_STORAGE_KEY, 'dark')
     const user = userEvent.setup()
     render(
       <PrefsProvider>
