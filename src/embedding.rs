@@ -39,6 +39,7 @@ pub fn validate() -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(not(test))]
 pub fn runtime_dir() -> PathBuf {
     // main validates this before any files or processes are created.
     resolve_runtime_dir(
@@ -46,6 +47,16 @@ pub fn runtime_dir() -> PathBuf {
         std::env::var_os("MIAO_RUNTIME_DIR").map(PathBuf::from),
     )
     .expect("validated Miao runtime directory")
+}
+
+#[cfg(test)]
+pub fn runtime_dir() -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join("miao-test-runtime");
+    std::fs::create_dir_all(&path).expect("create test runtime directory");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .expect("set test runtime directory permissions");
+    path
 }
 
 fn resolve_runtime_dir(embedded: bool, path: Option<PathBuf>) -> AppResult<PathBuf> {

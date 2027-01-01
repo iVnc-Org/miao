@@ -13,6 +13,7 @@ use tokio::sync::Semaphore;
 use crate::{
     responses::status_error,
     services::{
+        core_watch::while_responsive,
         failover::{
             fetch_selector, probe_once, saved_proxy_name, ProbeVerdict, Timings, CONTROLLER_BASE,
             PROBE_URLS,
@@ -49,13 +50,25 @@ pub async fn test_delays(
         return status_error::<()>(StatusCode::CONFLICT, "Proxy service is not running")
             .into_response();
     }
-    stream_delays(
-        state.http_client.clone(),
-        CONTROLLER_BASE.into(),
-        saved_proxy_name(load_last_proxy().await),
-        names,
-    )
-    .await
+    let hung = state.core_unresponsive.clone().notified_owned();
+    let response = while_responsive(&state, async {
+        stream_delays(
+            state.http_client.clone(),
+            CONTROLLER_BASE.into(),
+            saved_proxy_name(load_last_proxy().await),
+            names,
+        )
+        .await
+    })
+    .await;
+    match response {
+        None => super::clash::unresponsive(),
+        // Once headers are sent, ending without "done" tells the panel the batch failed.
+        Some(response) if response.status().is_success() => {
+            response.map(|body| Body::from_stream(body.into_data_stream().take_until(hung)))
+        }
+        Some(response) => response,
+    }
 }
 
 async fn stream_delays(
@@ -319,6 +332,32 @@ mod tests {
             .with_state(gate.clone());
         let (base, server) = controller((0..32).map(|i| i.to_string()).collect(), routes).await;
         (base, gate, events, server)
+    }
+
+    #[tokio::test]
+    async fn verdict_ends_an_open_delay_stream_without_done() {
+        use crate::services::{core_watch::tests::simulate_hang, singbox::running_child};
+        use futures::FutureExt;
+        let _guard = GATED_TEST.lock().await;
+        let (base, gate, mut events, server) = gated_controller().await;
+        let mut state = app_state(Default::default());
+        Arc::get_mut(&mut state).unwrap().http_client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(base).unwrap())
+            .build()
+            .unwrap();
+        crate::test_support::fake_core(&state).await;
+        let response = test_delays(State(state.clone()), Ok(Bytes::new())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        assert!(body.next().await.is_some());
+        tokio::select! {
+            _ = events.recv() => (),
+            _ = body.next() => panic!("probe ended before verdict"),
+        };
+        simulate_hang(&state, running_child(&state).await);
+        assert!(matches!(body.next().now_or_never(), Some(None)));
+        gate.release.add_permits(32);
+        server.abort();
     }
 
     #[tokio::test]

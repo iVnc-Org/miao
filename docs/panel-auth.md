@@ -53,6 +53,8 @@ CLI 和网页使用相同的配置路径规则。多实例通过 `--config` 区�
 - `POST /api/auth/login`：普通模式使用 JSON `{ "password": "…" }`，免密码模式可用 `{}`；需匹配 Host 的 Origin。
 - `POST /api/auth/logout`：会话 Cookie、Origin、`X-Miao-CSRF`。
 - `PUT /api/auth/password`：同上，JSON `{ "current_password": "…", "new_password": "…" }`。
+- `GET /api/status` 需要会话 Cookie。仅当 sing-box 没有响应时，`core_unresponsive_secs` 表示从首次失败的检查开始经过的秒数，此时 `running` 仍为真，`node_health.state` 为 `unknown`。`core_restart.state` 表示因没有响应而自动重启的状态，取值为 `restarting`（即将或正在重启）、`waiting`（`next_attempt_secs` 为距下次尝试的秒数）、`limited`（已达上限）或 `recovered`（恢复后 24 小时内，`count` 为自动重启成功次数，`last_restart_secs` 为距上次成功重启的秒数），其他情况下省略 `core_restart`。仅当代理未运行、启动失败且确认有遗留进程时，`leftover_core_pid` 返回其进程号。
+- `POST /api/service/restart` 需要会话 Cookie、同源 Origin 和 `X-Miao-CSRF`。重启当前 sing-box，或结束已核实的遗留进程后重新启动。两者都不存在时返回 400。自动重启期间收到的首个重启请求会等待并返回本次自动重启的结果，不会重复重启。
 - `GET /api/programs?names=curl,ssh` 需要会话 Cookie，返回最近联网的程序和草稿名称提示，最多 64 个名称，每个最多 255 字节。
 - `GET /api/clash/connections` 需要会话 Cookie，返回当前连接。`DELETE /api/clash/connections/{id}` 关闭单条连接，`DELETE /api/clash/connections` 关闭全部连接，两者还需同源 Origin 和 `X-Miao-CSRF`。
 - `POST /api/delays` 需要会话 Cookie、Origin 和 `X-Miao-CSRF`。可传 `{"names":["节点名"]}` 仅测试列表中的代理组成员，无请求体或省略 `names` 时测试全部成员。以 NDJSON 流返回当前选择、本次测试的节点总数和各节点延迟，正常结束时返回 `{"done":true}`。

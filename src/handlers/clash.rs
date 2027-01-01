@@ -13,18 +13,21 @@ use serde_json::json;
 use std::{
     future::Future,
     sync::{atomic::Ordering, Arc},
+    time::Duration,
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message as TungsteniteMessage};
 use tracing::warn;
 
 use crate::models::LastProxy;
 use crate::services::{
+    core_watch::while_responsive,
     failover::{fetch_group, Timings, CONTROLLER_BASE},
     proxy::{load_last_proxy, save_last_proxy},
 };
 use crate::state::AppState;
 
 const CLASH_WS_BASE: &str = "ws://127.0.0.1:6262";
+const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 pub struct DelayQuery {
@@ -49,6 +52,25 @@ fn clash_error(status: StatusCode, message: impl Into<String>) -> Response<Body>
             json!({ "success": false, "message": message.into() }).to_string(),
         ))
         .unwrap()
+}
+
+pub(super) fn unresponsive() -> Response<Body> {
+    clash_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "sing-box is not responding",
+    )
+}
+
+async fn bounded_request(
+    state: &AppState,
+    limit: Duration,
+    request: impl Future<Output = Response<Body>>,
+) -> Response<Body> {
+    match tokio::time::timeout(limit, while_responsive(state, request)).await {
+        Ok(None) => unresponsive(),
+        Err(_) => clash_error(StatusCode::BAD_GATEWAY, "Timed out waiting for sing-box"),
+        Ok(Some(response)) => response,
+    }
 }
 
 async fn clash_request(
@@ -90,24 +112,21 @@ async fn clash_request(
     }
 }
 
-pub async fn get_proxies(State(state): State<Arc<AppState>>) -> Response<Body> {
-    clash_request(
-        &state,
-        Method::GET,
-        &format!("{CONTROLLER_BASE}/proxies"),
-        None,
+async fn read_or_close(state: &AppState, method: Method, url: &str) -> Response<Body> {
+    bounded_request(
+        state,
+        REQUEST_LIMIT,
+        clash_request(state, method, url, None),
     )
     .await
 }
 
+pub async fn get_proxies(State(state): State<Arc<AppState>>) -> Response<Body> {
+    read_or_close(&state, Method::GET, &format!("{CONTROLLER_BASE}/proxies")).await
+}
+
 pub async fn connections(State(state): State<Arc<AppState>>, method: Method) -> Response<Body> {
-    clash_request(
-        &state,
-        method,
-        &format!("{CONTROLLER_BASE}/connections"),
-        None,
-    )
-    .await
+    read_or_close(&state, method, &format!("{CONTROLLER_BASE}/connections")).await
 }
 
 pub async fn close_connection(
@@ -118,7 +137,7 @@ pub async fn close_connection(
         return clash_error(StatusCode::BAD_REQUEST, "Invalid connection id");
     }
     let url = format!("{CONTROLLER_BASE}/connections/{}", urlencoding::encode(&id));
-    clash_request(&state, Method::DELETE, &url, None).await
+    read_or_close(&state, Method::DELETE, &url).await
 }
 
 pub async fn switch_proxy(
@@ -129,6 +148,7 @@ pub async fn switch_proxy(
     switch_proxy_at(
         &state,
         CONTROLLER_BASE,
+        REQUEST_LIMIT,
         group,
         body,
         load_last_proxy(),
@@ -140,6 +160,7 @@ pub async fn switch_proxy(
 async fn switch_proxy_at<F>(
     state: &AppState,
     base: &str,
+    limit: Duration,
     group: String,
     mut body: serde_json::Value,
     saved: impl Future<Output = Option<LastProxy>>,
@@ -151,28 +172,38 @@ where
     let condition = body
         .as_object_mut()
         .and_then(|obj| obj.remove("if_unchanged"));
-    if condition.is_none() {
-        state.startup_cancelled.store(true, Ordering::SeqCst);
-    }
-    let _config_update = state.config_update.lock().await;
     let selected_name = selected_proxy_name(&body).map(str::to_string);
     let url = format!("{base}/proxies/{}", urlencoding::encode(&group));
-    if let Some(expected) = &condition {
-        let Some(selector) = fetch_group(&state.http_client, &url, &Timings::default()).await
-        else {
-            return clash_error(StatusCode::BAD_GATEWAY, "Failed to read proxy selector");
-        };
-        let saved = saved
-            .await
-            .filter(|proxy| proxy.group == group)
-            .map(|proxy| proxy.name);
-        if expected.get("now").and_then(|value| value.as_str()) != Some(&selector.now)
-            || expected.get("saved") != Some(&json!(saved))
-        {
-            return clash_error(StatusCode::CONFLICT, "Proxy selection changed");
+    // Subscription fetches can hold this lock longer than the controller timeout.
+    let Some(_config_update) = while_responsive(state, async {
+        if condition.is_none() {
+            state.startup_cancelled.store(true, Ordering::SeqCst);
         }
-    }
-    let response = clash_request(state, Method::PUT, &url, Some(body)).await;
+        state.config_update.lock().await
+    })
+    .await
+    else {
+        return unresponsive();
+    };
+    let response = bounded_request(state, limit, async {
+        if let Some(expected) = &condition {
+            let Some(selector) = fetch_group(&state.http_client, &url, &Timings::default()).await
+            else {
+                return clash_error(StatusCode::BAD_GATEWAY, "Failed to read proxy selector");
+            };
+            let saved = saved
+                .await
+                .filter(|proxy| proxy.group == group)
+                .map(|proxy| proxy.name);
+            if expected.get("now").and_then(|value| value.as_str()) != Some(&selector.now)
+                || expected.get("saved") != Some(&json!(saved))
+            {
+                return clash_error(StatusCode::CONFLICT, "Proxy selection changed");
+            }
+        }
+        clash_request(state, Method::PUT, &url, Some(body)).await
+    })
+    .await;
 
     if response.status().is_success() {
         if let Some(name) = selected_name {
@@ -204,7 +235,9 @@ pub async fn test_proxy_delay(
         timeout,
         urlencoding::encode(query.test_url())
     );
-    clash_request(&state, Method::GET, &path, None).await
+    while_responsive(&state, clash_request(&state, Method::GET, &path, None))
+        .await
+        .unwrap_or_else(unresponsive)
 }
 
 pub async fn traffic_ws(
@@ -297,6 +330,82 @@ mod tests {
     use axum::{http::StatusCode, routing::get, Json, Router};
     use serde_json::Value;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn hung_core_rejects_controller_requests_without_contacting_it_or_waiting_for_a_switch() {
+        use crate::services::{core_watch::tests::simulate_hang, singbox::running_child};
+        use crate::test_support::{
+            app_state, authenticated_router, controller_listener, empty_request, fake_core,
+            json_request, response_json,
+        };
+        use futures::FutureExt;
+        use tower::ServiceExt;
+
+        let mut state = app_state(Default::default());
+        let listener = controller_listener(&mut state).await;
+        fake_core(&state).await;
+        let app = authenticated_router(state.clone()).await;
+        let _busy = state.config_update.lock().await;
+        let switch = |body| json_request("PUT", "/api/clash/proxies/proxy", body);
+        let conditional = || switch(json!({"name":"b","if_unchanged":{"now":"a","saved":null}}));
+        let mut queued = Box::pin(app.clone().oneshot(conditional()));
+        assert!(futures::poll!(&mut queued).is_pending());
+        simulate_hang(&state, running_child(&state).await);
+        let response = queued
+            .now_or_never()
+            .expect("verdict cancels the lock wait")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        for request in [
+            empty_request("GET", "/api/clash/proxies"),
+            empty_request("GET", "/api/clash/connections"),
+            empty_request("DELETE", "/api/clash/connections"),
+            empty_request("DELETE", "/api/clash/connections/one"),
+            switch(json!({"name":"b"})),
+            conditional(),
+            empty_request("GET", "/api/clash/proxies/a/delay?timeout=3000"),
+            empty_request("POST", "/api/delays"),
+        ] {
+            let response =
+                tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(request))
+                    .await
+                    .expect("a hung controller must be bypassed")
+                    .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response_json(response).await["message"],
+                "sing-box is not responding"
+            );
+        }
+        assert!(listener.accept().now_or_never().is_none());
+        assert!(!state.startup_cancelled.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn silent_controller_is_bounded_even_without_a_verdict() {
+        use crate::test_support::{app_state, controller_listener, response_json};
+        let mut state = app_state(Default::default());
+        let _listener = controller_listener(&mut state).await;
+        let request = super::clash_request(
+            &state,
+            axum::http::Method::GET,
+            super::CONTROLLER_BASE,
+            None,
+        );
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::bounded_request(&state, Duration::from_millis(50), request),
+        )
+        .await
+        .expect("controller wait limit");
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response_json(response).await["message"],
+            "Timed out waiting for sing-box"
+        );
+    }
 
     #[tokio::test]
     async fn connection_routes_forward_to_the_controller_without_caching() {
@@ -373,6 +482,7 @@ mod tests {
         let response = super::switch_proxy_at(
             &state,
             &base,
+            super::REQUEST_LIMIT,
             "proxy".into(),
             body.clone(),
             async {
@@ -402,6 +512,77 @@ mod tests {
             !conditional || expected.is_success()
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn switch_gets_the_full_controller_timeout_after_a_slow_config_update() {
+        use crate::test_support::{app_state, controller_listener, fake_core};
+
+        let mut state = app_state(Default::default());
+        let listener = controller_listener(&mut state).await;
+        fake_core(&state).await;
+        let controller = Router::new().route(
+            "/proxies/proxy",
+            get(|| async { Json(json!({"now":"a","all":["a","b"]})) })
+                .put(|| async { StatusCode::NO_CONTENT }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, controller).await.unwrap() });
+        let busy = state.config_update.lock().await;
+        let limit = Duration::from_secs(1);
+        let mut persisted = None;
+        let mut switch = Box::pin(super::switch_proxy_at(
+            &state,
+            super::CONTROLLER_BASE,
+            limit,
+            "proxy".into(),
+            json!({"name":"b","if_unchanged":{"now":"a","saved":null}}),
+            std::future::ready(None),
+            |proxy| {
+                assert!(state.config_update.try_lock().is_err());
+                persisted = Some((proxy.group, proxy.name));
+                std::future::ready(Ok(()))
+            },
+        ));
+        assert!(
+            tokio::time::timeout(limit + Duration::from_millis(100), &mut switch)
+                .await
+                .is_err()
+        );
+        drop(busy);
+        assert_eq!(switch.await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(persisted, Some(("proxy".into(), "b".into())));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn switch_still_times_out_on_a_silent_selector_read_or_put() {
+        use crate::test_support::{app_state, controller_listener, response_json};
+
+        let mut state = app_state(Default::default());
+        let _listener = controller_listener(&mut state).await;
+        for body in [
+            json!({"name":"b","if_unchanged":{"now":"a","saved":null}}),
+            json!({"name":"b"}),
+        ] {
+            let switch = super::switch_proxy_at(
+                &state,
+                super::CONTROLLER_BASE,
+                Duration::from_millis(50),
+                "proxy".into(),
+                body,
+                std::future::ready(None),
+                |_| async { panic!("a timed out switch must not be saved") },
+            );
+            let response = tokio::time::timeout(Duration::from_secs(5), switch)
+                .await
+                .expect("controller timeout");
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(
+                response_json(response).await["message"],
+                "Timed out waiting for sing-box"
+            );
+            assert!(state.config_update.try_lock().is_ok());
+        }
     }
 
     #[tokio::test]

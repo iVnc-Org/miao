@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react'
-import { API_HEADERS } from '../utils.js'
+import { API_HEADERS, CoreUnresponsive, fetchController } from '../utils.js'
 import { useI18n } from '../i18n.jsx'
 import { useWebSocket } from './useWebSocket.js'
 import { readDelays } from './delayStream.js'
@@ -368,17 +368,24 @@ export function usePool(mode) {
 export function useProxies(status) {
   const [proxies, setProxies] = useState({})
   const requestId = useRef(0)
+  const pending = useRef(null)
 
   const clashApiBase = useMemo(() => '/api/clash', [])
 
-  const fetchProxies = useCallback(async () => {
+  const fetchProxies = useCallback(async (refresh = false) => {
+    // The first read can still be pending when the polling timer fires.
+    if (pending.current && !refresh) return
     const id = ++requestId.current
+    pending.current = id
     try {
       const response = await fetch(`${clashApiBase}/proxies`)
+      if (!response.ok) return
       const payload = await response.json()
-      if (id === requestId.current) setProxies(payload.proxies || {})
+      if (id === requestId.current && payload.proxies) setProxies(payload.proxies)
     } catch {
-      if (id === requestId.current) setProxies({})
+      // A timeout can precede the hang verdict. Keep the last live selection.
+    } finally {
+      if (pending.current === id) pending.current = null
     }
   }, [clashApiBase])
 
@@ -402,11 +409,14 @@ export function useProxies(status) {
   const primaryGroup = primaryGroupName ? selectorGroups[primaryGroupName] : null
 
   // 服务停止时清空 proxies
+  const stopped = !status.running && status.core_restart?.state !== 'restarting'
   useEffect(() => {
-    if (!status.running) {
+    if (stopped) {
+      requestId.current++
+      pending.current = null
       setProxies({})
     }
-  }, [status.running])
+  }, [stopped])
 
   return { proxies, setProxies, fetchProxies, selectProxy, selectorGroups, primaryGroupName, primaryGroup }
 }
@@ -455,7 +465,7 @@ export function useConnections(status, clashApiBase) {
     const request = ++latest.current
     setConnectionsLoading(true)
     try {
-      const response = await fetch(`${clashApiBase}/connections`)
+      const response = await fetchController(`${clashApiBase}/connections`)
       if (!response.ok) {
         if (latest.current === request) setConnectionsError(t('connections.fetchFailedStatus', { status: response.status }))
         return null
@@ -487,8 +497,8 @@ export function useConnections(status, clashApiBase) {
       })
       setConnectionsError('')
       return payload
-    } catch {
-      if (latest.current === request) setConnectionsError(t('connections.fetchFailed'))
+    } catch (error) {
+      if (latest.current === request) setConnectionsError(t(error instanceof CoreUnresponsive ? 'status.unresponsiveTitle' : 'connections.fetchFailed'))
       return null
     } finally {
       if (latest.current === request) setConnectionsLoading(false)
@@ -506,8 +516,9 @@ export function useConnections(status, clashApiBase) {
   }, [status.running])
 
   const close = useCallback(async (suffix, failure) => {
-    const response = await fetch(`${clashApiBase}/connections${suffix}`, { method: 'DELETE' }).catch(() => null)
-    if (!response) throw new Error(t(failure))
+    const response = await fetchController(`${clashApiBase}/connections${suffix}`, { method: 'DELETE' }).catch((error) => {
+      throw new Error(t(error instanceof CoreUnresponsive ? 'status.unresponsiveTitle' : failure))
+    })
     if (!response.ok) throw new Error(t(`${failure}Status`, { status: response.status }))
     await fetchConnections()
   }, [clashApiBase, fetchConnections, t])
@@ -549,7 +560,8 @@ export function useVersion() {
   return { versionInfo, setVersionInfo, fetchVersion }
 }
 
-export function useDelays() {
+export function useDelays(showToast) {
+  const { t } = useI18n()
   const [delays, setDelays] = useState(() => (
     readStoredResults(DELAY_RESULTS_STORAGE_KEY, isValidDelay)
   ))
@@ -571,19 +583,20 @@ export function useDelays() {
   const testDelay = useCallback(async (clashApiBase, nodeName) => {
     setTestingNodes((prev) => ({ ...prev, [nodeName]: true }))
     try {
-      const response = await fetch(`${clashApiBase}/proxies/${encodeURIComponent(nodeName)}/delay?timeout=3000&url=https://www.gstatic.com/generate_204`)
+      const response = await fetchController(`${clashApiBase}/proxies/${encodeURIComponent(nodeName)}/delay?timeout=3000&url=https://www.gstatic.com/generate_204`)
       if (!response.ok) {
         setDelays((prev) => ({ ...prev, [nodeName]: -1 }))
         return
       }
       const payload = await response.json()
       setDelays((prev) => ({ ...prev, [nodeName]: payload.delay > 0 ? payload.delay : -1 }))
-    } catch {
-      setDelays((prev) => ({ ...prev, [nodeName]: -1 }))
+    } catch (error) {
+      if (error instanceof CoreUnresponsive) showToast?.(t('status.unresponsiveTitle'), 'error')
+      else setDelays((prev) => ({ ...prev, [nodeName]: -1 }))
     } finally {
       finishNode(nodeName)
     }
-  }, [finishNode])
+  }, [finishNode, showToast, t])
 
   const testGroupDelays = useCallback(async (names, signal) => {
     const members = [...new Set(names)]

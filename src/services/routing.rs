@@ -69,6 +69,16 @@ pub fn supersede(state: &AppState) -> u64 {
     state.runtime_epoch.fetch_add(1, Ordering::SeqCst) + 1
 }
 
+pub fn supersede_if_current(state: &AppState, epoch: u64) -> AppResult<u64> {
+    check_current(state, epoch)?;
+    state
+        .runtime_epoch
+        .compare_exchange(epoch, epoch + 1, Ordering::SeqCst, Ordering::SeqCst)
+        .map_err(|_| AppError::message("START_CANCELLED: restart superseded by another request"))?;
+    state.startup_cancelled.store(true, Ordering::SeqCst);
+    Ok(epoch + 1)
+}
+
 pub fn is_current(state: &AppState, epoch: u64) -> bool {
     state.runtime_epoch.load(Ordering::SeqCst) == epoch
         && !state.shutting_down.load(Ordering::SeqCst)

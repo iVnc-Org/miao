@@ -21,6 +21,8 @@ html[data-theme='dark'] {
     --success: #4a9e75;
     --warning: #a07840;
     --danger: #b05252;
+    --status-danger: #ff9696;
+    --status-warning: #f0b85d;
     --control: #3a4d66;
     --control-soft: #333846;
     --tile: #252b35;
@@ -65,6 +67,8 @@ html[data-theme='light'] {
     --success: #2f7a56;
     --warning: #9a6b28;
     --danger: #b05252;
+    --status-danger: #a33131;
+    --status-warning: #875509;
     --control: #d9e4f0;
     --control-soft: #e6eaef;
     --tile: #f6f7f9;
@@ -222,9 +226,27 @@ html[data-embed-mode='true'] .shell {
     font-size: 12px;
     font-weight: 500;
 }
-.run-badge.running {
+.run-badge.running,
+.status-pill-icon.running {
     background: var(--surface-green-soft);
     color: var(--success);
+}
+.run-badge.initializing,
+.status-pill-icon.initializing {
+    background: var(--surface-blue);
+    color: var(--accent-strong);
+}
+.run-badge.nodeDown,
+.status-pill-icon.nodeDown {
+    background: var(--surface-warning);
+    color: var(--status-warning);
+}
+.run-badge.unresponsive,
+.run-badge.interrupted,
+.status-pill-icon.unresponsive,
+.status-pill-icon.interrupted {
+    background: var(--surface-red);
+    color: var(--status-danger);
 }
 .run-badge.stopped {
     background: var(--surface-red);
@@ -323,18 +345,20 @@ html[data-embed-mode='true'] .workspace {
 .status-pill-icon {
     width: 36px;
     height: 36px;
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: center;
     border-radius: 18px;
-    background: var(--surface-green-soft);
+    background: var(--surface-soft);
+    color: var(--text-muted);
 }
 .status-pill-dot {
     width: 10px;
     height: 10px;
     border-radius: 999px;
-    background: var(--success);
-    box-shadow: 0 0 20px rgba(74, 158, 117, 0.5);
+    background: currentColor;
+    box-shadow: 0 0 20px color-mix(in srgb, currentColor 50%, transparent);
 }
 .status-copy {
     display: flex;
@@ -364,6 +388,24 @@ html[data-embed-mode='true'] .workspace {
     flex-wrap: wrap;
     align-items: center;
     gap: 4px 8px;
+}
+.status-card-body:has(.restart-alert) {
+    flex-wrap: wrap;
+}
+.status-left-wrap:has(.restart-alert) {
+    flex: 1 1 18rem;
+    align-items: flex-start;
+}
+.restart-alert {
+    margin-top: 4px;
+    color: var(--status-danger);
+    line-height: 1.6;
+    row-gap: 8px;
+}
+.restart-alert .btn {
+    max-width: 100%;
+    white-space: normal;
+    color: var(--text-strong);
 }
 .recovery-alert span,
 .recovery-reason {
@@ -643,6 +685,10 @@ html[data-embed-mode='true'] .right-column {
     background: var(--success);
     box-shadow: 0 0 16px rgba(74, 158, 117, 0.45);
 }
+.banner-dot.inactive {
+    background: var(--text-muted);
+    box-shadow: none;
+}
 .banner-copy {
     display: flex;
     flex-direction: column;
@@ -782,7 +828,13 @@ html[data-embed-mode='true'] .right-column {
     height: 6px;
     flex-shrink: 0;
     border-radius: 999px;
+    background: var(--text-muted);
+}
+.proxy-card.running .proxy-tag-dot {
     background: var(--success);
+}
+.proxy-card.nodeDown .proxy-tag-dot {
+    background: var(--danger);
 }
 .proxy-test-chip {
     display: inline-flex;
@@ -1965,6 +2017,12 @@ a.commit-badge:hover {
     }
     .status-card-body {
         flex-wrap: wrap;
+    }
+    .status-card-body button {
+        min-height: 40px;
+    }
+    .status-card-body:has(.restart-alert) {
+        row-gap: 12px;
     }
     .traffic-chip {
         order: 3;

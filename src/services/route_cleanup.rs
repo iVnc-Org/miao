@@ -3,15 +3,27 @@
 use super::openwrt::{command_output, command_search_dirs, find_command};
 use super::routing::{EffectiveRouting, RoutingPlan};
 use crate::error::{AppError, AppResult};
+use crate::state::AppState;
+use nix::libc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    os::unix::fs::MetadataExt,
-    path::PathBuf,
+    io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::MetadataExt,
+    },
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Identity {
+    pid: u32,
+    start_ticks: u64,
+}
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
@@ -19,6 +31,8 @@ struct Journal {
     namespace: u64,
     pid: u32,
     start_ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manager: Option<Identity>,
     tun: String,
     rules: BTreeSet<Vec<String>>,
     #[serde(default)]
@@ -41,12 +55,139 @@ fn context() -> AppResult<(String, u64)> {
     ))
 }
 fn start_ticks(pid: u32) -> Option<u64> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let fields: Vec<&str> = text.rsplit_once(") ")?.1.split_whitespace().collect();
+    read_ticks(pid).ok().flatten()
+}
+
+fn read_ticks(pid: u32) -> io::Result<Option<u64>> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let fields: Vec<_> = text
+        .rsplit_once(") ")
+        .ok_or_else(invalid)?
+        .1
+        .split_whitespace()
+        .collect();
     if fields.first() == Some(&"Z") {
-        return None;
+        return Ok(None);
     }
-    fields.get(19)?.parse().ok()
+    fields
+        .get(19)
+        .and_then(|ticks| ticks.parse().ok())
+        .map(Some)
+        .ok_or_else(invalid)
+}
+
+fn pidfd(pid: u32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+impl Identity {
+    fn dead_or_self(self) -> bool {
+        match read_ticks(self.pid) {
+            Ok(ticks) => ticks != Some(self.start_ticks) || self.pid == std::process::id(),
+            // A restricted /proc mount can hide live processes.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                pidfd(self.pid).is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+pub struct LeftoverCore {
+    core: Identity,
+    manager: Identity,
+    home: PathBuf,
+    handle: OwnedFd,
+}
+
+impl LeftoverCore {
+    pub fn pid(&self) -> u32 {
+        self.core.pid
+    }
+
+    pub fn find(home: &Path, child: Option<u32>) -> Option<Self> {
+        let bytes = std::fs::read(home.join("network-ownership.json")).ok()?;
+        let record: Journal = serde_json::from_slice(&bytes).ok()?;
+        let manager = record.manager?;
+        let pid = record.pid;
+        if child == Some(pid)
+            || pid == std::process::id()
+            || pid == manager.pid
+            || !(1..=i32::MAX as u32).contains(&manager.pid)
+            || manager.start_ticks == 0
+        {
+            return None;
+        }
+        let (boot, namespace) = context().ok()?;
+        if record.boot != boot || record.namespace != namespace || !manager.dead_or_self() {
+            return None;
+        }
+        // Pin the process before checking its identity so PID reuse cannot redirect a signal.
+        let handle = pidfd(pid).ok()?;
+        if std::fs::metadata(format!("/proc/{pid}/ns/net")).ok()?.ino() != namespace {
+            return None;
+        }
+        let link = format!("/proc/{pid}/exe");
+        let exe = std::fs::read_link(&link).ok()?;
+        let directory = home.canonicalize().ok()?;
+        let deleted = exe == directory.join("sing-box (deleted)")
+            && std::fs::metadata(link).ok()?.nlink() == 0;
+        if (exe != directory.join("sing-box") && !deleted)
+            || start_ticks(pid) != Some(record.start_ticks)
+        {
+            return None;
+        }
+        Some(Self {
+            core: Identity {
+                pid,
+                start_ticks: record.start_ticks,
+            },
+            manager,
+            home: home.to_owned(),
+            handle,
+        })
+    }
+
+    pub async fn terminate(self, state: &AppState, epoch: u64) -> AppResult<()> {
+        let handle = tokio::io::unix::AsyncFd::new(self.handle)?;
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            let slot = state.sing_process.lock().await;
+            let proof = Self::find(&self.home, slot.as_ref().map(|process| process.pid));
+            if !proof.is_some_and(|other| self.core == other.core && self.manager == other.manager)
+            {
+                return Err(AppError::message(
+                    "Cannot confirm ownership of the previous sing-box",
+                ));
+            }
+            super::routing::check_current(state, epoch)?;
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    handle.as_raw_fd(),
+                    signal,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+            if result < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            drop(slot);
+            if let Ok(ready) = tokio::time::timeout(Duration::from_secs(3), handle.readable()).await
+            {
+                let _ready = ready?;
+                return Ok(());
+            }
+        }
+        Err(AppError::message(
+            "Timed out waiting for the previous sing-box to exit",
+        ))
+    }
 }
 
 async fn nft_handle() -> AppResult<Option<u64>> {
@@ -195,11 +336,16 @@ impl RouteOwnership {
         })?;
         *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, ticks));
         let (boot, namespace) = context()?;
+        let manager_pid = std::process::id();
         let journal = Journal {
             boot,
             namespace,
             pid,
             start_ticks: ticks,
+            manager: start_ticks(manager_pid).map(|start_ticks| Identity {
+                pid: manager_pid,
+                start_ticks,
+            }),
             tun: self.tun.clone(),
             rules: self
                 .added
@@ -437,6 +583,187 @@ fn legacy_rule_key(rule: &[String]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::services::routing::{self, RuntimePhase};
+    use crate::test_support::{app_state, set_child};
+    use std::fs;
+    use std::os::unix::process::ExitStatusExt;
+    use tokio::process::{Child, Command};
+
+    fn test_core(label: &str, ignore_term: bool) -> (PathBuf, Child, Value) {
+        let home =
+            std::env::temp_dir().join(format!("miao-leftover-{}-{label}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let exe = home.join("sing-box");
+        fs::copy("/bin/sleep", &exe).unwrap();
+        let mut command = Command::new(exe);
+        if ignore_term {
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+        }
+        command.arg("120").kill_on_drop(true);
+        // A parallel test may fork while the copy is still open for writing (ETXTBSY).
+        let child = loop {
+            match command.spawn() {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => break result.unwrap(),
+            }
+        };
+        let pid = child.id().unwrap();
+        let manager = std::process::id();
+        let (boot, namespace) = context().unwrap();
+        let record = serde_json::json!({
+            "pid":pid, "start_ticks":start_ticks(pid), "boot":boot, "namespace":namespace,
+            "manager":{"pid":manager, "start_ticks":start_ticks(manager)},
+            "tun":"test", "table":"2022", "rules":[], "first_priority":9000, "fallback_priority":32768,
+        });
+        fs::write(home.join("network-ownership.json"), record.to_string()).unwrap();
+        (home, child, record)
+    }
+
+    #[tokio::test]
+    async fn every_signal_requires_a_current_record_and_complete_proof() {
+        let (home, mut child, valid) = test_core("proof", false);
+        let path = home.join("network-ownership.json");
+        let state = app_state(Default::default());
+        let mut manager = Command::new("sleep")
+            .arg("120")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let manager_pid = manager.id().unwrap();
+        for condition in [
+            "boot",
+            "namespace",
+            "start",
+            "manager",
+            "old",
+            "missing",
+            "name",
+            "directory",
+        ] {
+            let target = LeftoverCore::find(&home, None).expect("valid ownership");
+            let mut record = valid.clone();
+            let exe = home.join("sing-box");
+            let moved = home.join("other").join("sing-box");
+            match condition {
+                "boot" => record["boot"] = "previous".into(),
+                "namespace" => record["namespace"] = 0.into(),
+                "start" => record["start_ticks"] = 0.into(),
+                "manager" => {
+                    record["manager"] = serde_json::json!({
+                        "pid":manager_pid, "start_ticks":start_ticks(manager_pid),
+                    })
+                }
+                "old" => {
+                    record.as_object_mut().unwrap().remove("manager");
+                    let old: Journal = serde_json::from_value(record.clone()).unwrap();
+                    assert!(old.manager.is_none());
+                }
+                "missing" => fs::remove_file(&path).unwrap(),
+                "name" => fs::rename(&exe, home.join("wrong")).unwrap(),
+                "directory" => {
+                    fs::create_dir(home.join("other")).unwrap();
+                    fs::rename(&exe, &moved).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            if condition != "missing" {
+                fs::write(&path, record.to_string()).unwrap();
+            }
+            assert!(LeftoverCore::find(&home, None).is_none(), "{condition}");
+            assert!(target.terminate(&state, 0).await.is_err(), "{condition}");
+            assert!(child.try_wait().unwrap().is_none(), "{condition}");
+            if condition == "name" {
+                fs::rename(home.join("wrong"), &exe).unwrap();
+            } else if condition == "directory" {
+                fs::rename(&moved, &exe).unwrap();
+            }
+            fs::write(&path, valid.to_string()).unwrap();
+        }
+        manager.kill().await.unwrap();
+        let target = LeftoverCore::find(&home, None).unwrap();
+        let pid = set_child(&state, child).await;
+        assert!(LeftoverCore::find(&home, Some(pid)).is_none());
+        assert!(target.terminate(&state, 0).await.is_err());
+        let mut process = state.sing_process.lock().await.take().unwrap();
+        assert!(process.child.try_wait().unwrap().is_none());
+        process.child.kill().await.unwrap();
+        assert!(LeftoverCore::find(&home, None).is_none());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dead_manager_and_replaced_executable_are_recognized_only_in_failed_status() {
+        let (home, mut child, mut record) = test_core("status", false);
+        let mut manager = Command::new("sleep")
+            .arg("120")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let manager_pid = manager.id().unwrap();
+        record["manager"] =
+            serde_json::json!({"pid":manager_pid, "start_ticks":start_ticks(manager_pid)});
+        fs::write(home.join("network-ownership.json"), record.to_string()).unwrap();
+        fs::remove_file(home.join("sing-box")).unwrap();
+        let state = app_state(Default::default());
+        let status = || async {
+            let response = crate::handlers::service::status_in(state.clone(), &home).await;
+            serde_json::to_value(response.0.data).unwrap()
+        };
+        routing::status(&state, RuntimePhase::Failed, None, None);
+        assert!(status().await.get("leftover_core_pid").is_none());
+        manager.kill().await.unwrap();
+        for phase in [
+            RuntimePhase::Stopped,
+            RuntimePhase::Preparing,
+            RuntimePhase::Starting,
+            RuntimePhase::Ready,
+        ] {
+            routing::status(&state, phase, None, None);
+            assert!(status().await.get("leftover_core_pid").is_none());
+        }
+        routing::status(&state, RuntimePhase::Failed, None, None);
+        let failed = status().await;
+        assert_eq!(failed["leftover_core_pid"], child.id().unwrap());
+        assert_eq!(failed["running"], false);
+        assert!(failed.get("pid").is_none());
+        assert!(failed.get("core_unresponsive_secs").is_none());
+        let core = LeftoverCore::find(&home, None).unwrap();
+        core.terminate(&state, 0).await.unwrap();
+        assert!(start_ticks(child.id().unwrap()).is_none());
+        assert_eq!(child.wait().await.unwrap().signal(), Some(libc::SIGTERM));
+        assert!(status().await.get("leftover_core_pid").is_none());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn escalation_rechecks_ownership_after_the_grace_period() {
+        for revoke in [false, true] {
+            let (home, mut child, _) = test_core(&format!("kill-{revoke}"), true);
+            let state = app_state(Default::default());
+            let core = LeftoverCore::find(&home, None).unwrap();
+            let stop = core.terminate(&state, 0);
+            tokio::pin!(stop);
+            assert!(futures::poll!(&mut stop).is_pending());
+            if revoke {
+                fs::remove_file(home.join("network-ownership.json")).unwrap();
+                assert!(stop.await.is_err());
+                assert!(child.try_wait().unwrap().is_none());
+                child.kill().await.unwrap();
+            } else {
+                stop.await.unwrap();
+                assert_eq!(child.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+            }
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
 
     fn owner() -> RouteOwnership {
         RouteOwnership {

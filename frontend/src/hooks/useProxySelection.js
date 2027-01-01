@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useI18n } from '../i18n.jsx'
-import { API_HEADERS } from '../utils.js'
+import { API_HEADERS, CoreUnresponsive, fetchController } from '../utils.js'
 
 export function useProxySelection({
   status, primaryGroup, fetchStatus, testGroupDelays, selectProxy, setNodeInventory, showToast,
@@ -39,7 +39,7 @@ export function useProxySelection({
     // Never let a slow automatic PUT land after a click.
     const request = (pendingSwitch.current || Promise.resolve()).then(async () => {
       if (run?.cancelled) return false
-      const response = await fetch(`/api/clash/proxies/${encodeURIComponent(group)}`, {
+      const response = await fetchController(`/api/clash/proxies/${encodeURIComponent(group)}`, {
         method: 'PUT',
         headers: API_HEADERS,
         body: JSON.stringify({ name, if_unchanged: run?.condition }),
@@ -47,8 +47,10 @@ export function useProxySelection({
       if (run && response.status === 409) return false
       if (!response.ok) throw new Error('Switch failed')
       return true
-    }).catch(() => {
-      if (!run?.cancelled && pendingSwitch.current === request) showToast(t('toast.switchFailed'), 'error')
+    }).catch((error) => {
+      if (!run?.cancelled && pendingSwitch.current === request) {
+        showToast(t(error instanceof CoreUnresponsive ? 'status.unresponsiveTitle' : 'toast.switchFailed'), 'error')
+      }
       return false
     })
     pendingSwitch.current = request
@@ -87,8 +89,10 @@ export function useProxySelection({
       }
       showToast(t(already ? 'proxy.alreadyFastest' : 'proxy.usingFastest', fastest), 'success')
       if (setup) setSetupNote({ node: fastest.name, key: 'proxy.usingFastest', vars: fastest })
-    } catch {
-      if (!run.controller.signal.aborted) showToast(t('proxy.testFailed'), 'error')
+    } catch (error) {
+      if (!run.controller.signal.aborted) {
+        showToast(t(error instanceof CoreUnresponsive ? 'status.unresponsiveTitle' : 'proxy.testFailed'), 'error')
+      }
     } finally {
       active.current = null
       setChoosing(false)

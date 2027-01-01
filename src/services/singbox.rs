@@ -34,6 +34,22 @@ compile_error!("Unsupported architecture: only x86_64 and aarch64 are supported.
 const IP_RULE_BINARY: &[u8] = include_bytes!("../../embedded/geoip-cn.srs");
 const SITE_RULE_BINARY: &[u8] = include_bytes!("../../embedded/geosite-geolocation-cn.srs");
 
+#[cfg(test)]
+static PREPARATION_ERROR_FOR_TEST: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn fail_preparation_for_test(fail: bool) {
+    PREPARATION_ERROR_FOR_TEST.store(fail, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn preparation_error_for_test() -> AppResult<()> {
+    if PREPARATION_ERROR_FOR_TEST.load(Ordering::SeqCst) {
+        return Err(AppError::message("TEST_PREPARATION_FAILED"));
+    }
+    Ok(())
+}
+
 pub fn get_sing_box_home() -> PathBuf {
     crate::embedding::runtime_dir()
 }
@@ -141,16 +157,13 @@ pub async fn validate_sing_box_config() -> AppResult<()> {
 ///
 /// try_wait 回收子进程；保留退出句柄，交给生命周期锁下的清理收回防火墙规则。
 pub async fn sing_box_is_running(state: &Arc<AppState>) -> bool {
-    let mut lock = state.sing_process.lock().await;
+    running_child(state).await.is_some()
+}
 
-    match &mut *lock {
-        Some(proc) => match proc.child.try_wait() {
-            Ok(Some(_)) => false,
-            Ok(None) => true,
-            Err(_) => false,
-        },
-        None => false,
-    }
+pub async fn running_child(state: &AppState) -> Option<(u32, Instant)> {
+    let mut lock = state.sing_process.lock().await;
+    let process = lock.as_mut()?;
+    matches!(process.child.try_wait(), Ok(None)).then_some((process.pid, process.started_at))
 }
 
 #[cfg(test)]
@@ -251,44 +264,62 @@ fn capture_child_output(
     output
 }
 
-pub async fn start_sing_internal(state: &Arc<AppState>) -> AppResult<()> {
+pub async fn start_sing_internal(state: &Arc<AppState>, epoch: u64) -> AppResult<()> {
     let mode = state.config.read().await.mode;
-    start_sing_with_mode(state, mode).await
+    start_sing_with_mode(state, mode, epoch).await
 }
 
-pub(super) async fn start_sing_with_mode(state: &Arc<AppState>, mode: ProxyMode) -> AppResult<()> {
+pub(super) async fn start_sing_with_mode(
+    state: &Arc<AppState>,
+    mode: ProxyMode,
+    epoch: u64,
+) -> AppResult<()> {
     let _lifecycle = state.sing_lifecycle.lock().await;
+    start_locked(state, mode, epoch).await
+}
+
+pub(crate) async fn start_locked(
+    state: &Arc<AppState>,
+    mode: ProxyMode,
+    epoch: u64,
+) -> AppResult<()> {
     let _ = extract_sing_box()?;
     if sing_box_is_running(state).await {
         return Err(AppError::AlreadyRunning);
     }
-    if let Some(error) = stop_locked(state).await {
-        return Err(AppError::message(error));
-    }
-    let (mut config, mut plan, epoch) = routing::read_plan().await?;
-    routing::check_current(state, epoch)?;
-    super::openwrt_dns::recover_stale(&get_sing_box_home()).await?;
-    let dns_intent = crate::models::Config {
-        mode: if config["inbounds"]
-            .as_array()
-            .is_some_and(|inbounds| inbounds.iter().any(|i| i["tag"] == "dns-in"))
-        {
-            crate::models::ProxyMode::Global
-        } else {
-            crate::models::ProxyMode::Pool
-        },
-        ..Default::default()
-    };
-    let dns_plan = super::openwrt_dns::preflight(&dns_intent).await?;
-    if plan.effective != EffectiveRouting::None {
-        super::openwrt::check_net_admin()?;
-        if !super::openwrt::tun_available()? {
-            return Err(AppError::message(
-                "TUN_UNAVAILABLE: host preparation is required before activation",
-            ));
-        }
-    }
+    let mut epoch = epoch;
+    let mut status_plan = None;
     let result = async {
+        if let Some(error) = stop_locked(state).await {
+            return Err(AppError::message(error));
+        }
+        let (mut config, mut plan, prepared_epoch) = routing::read_plan().await?;
+        epoch = prepared_epoch;
+        status_plan = Some(plan.clone());
+        routing::check_current(state, epoch)?;
+        #[cfg(test)]
+        preparation_error_for_test()?;
+        super::openwrt_dns::recover_stale(&get_sing_box_home()).await?;
+        let dns_intent = crate::models::Config {
+            mode: if config["inbounds"]
+                .as_array()
+                .is_some_and(|inbounds| inbounds.iter().any(|i| i["tag"] == "dns-in"))
+            {
+                crate::models::ProxyMode::Global
+            } else {
+                crate::models::ProxyMode::Pool
+            },
+            ..Default::default()
+        };
+        let dns_plan = super::openwrt_dns::preflight(&dns_intent).await?;
+        if plan.effective != EffectiveRouting::None {
+            super::openwrt::check_net_admin()?;
+            if !super::openwrt::tun_available()? {
+                return Err(AppError::message(
+                    "TUN_UNAVAILABLE: host preparation is required before activation",
+                ));
+            }
+        }
         for attempt in 0..2 {
             routing::check_current(state, epoch)?;
             routing::status_with_epoch(
@@ -298,7 +329,7 @@ pub(super) async fn start_sing_with_mode(state: &Arc<AppState>, mode: ProxyMode)
                 None,
                 Some(epoch),
             );
-            validate_sing_box_config().await?;
+            routing::cancellable(state, epoch, validate_sing_box_config()).await?;
             routing::check_current(state, epoch)?;
             let tun = config["inbounds"]
                 .as_array()
@@ -407,6 +438,7 @@ pub(super) async fn start_sing_with_mode(state: &Arc<AppState>, mode: ProxyMode)
                             "内核不支持启动所需 nftables 规则，已自动适配为策略路由"
                                 .into(),
                         );
+                        status_plan = Some(plan.clone());
                         routing::apply(&mut config, &plan)?;
                         routing::write_config(&config, &plan, epoch).await?;
                         continue;
@@ -430,7 +462,7 @@ pub(super) async fn start_sing_with_mode(state: &Arc<AppState>, mode: ProxyMode)
                 } else {
                     RuntimePhase::Failed
                 },
-                Some(plan),
+                status_plan,
                 Some(match cleanup {
                     Some(cleanup) => format!("{error}; cleanup failed: {cleanup}"),
                     None => error.to_string(),
@@ -807,7 +839,7 @@ pub async fn stop_sing_internal(state: &Arc<AppState>) -> AppResult<()> {
     }
 }
 
-async fn stop_locked(state: &Arc<AppState>) -> Option<String> {
+pub(crate) async fn stop_locked(state: &Arc<AppState>) -> Option<String> {
     let mut failure = None;
     let dns = state
         .sing_process
@@ -1022,5 +1054,96 @@ mod tests {
             startup_output_details(b"startup context\n", b"fatal error\n"),
             "stderr: fatal error\nstdout: startup context"
         );
+    }
+
+    #[tokio::test]
+    async fn unreadable_prepared_config_is_recorded_as_failed() {
+        let _lock = crate::test_support::runtime_dir_lock().lock().await;
+        let state = crate::test_support::app_state(crate::models::Config::default());
+        let epoch = state
+            .runtime_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        super::routing::status_with_epoch(
+            &state,
+            super::RuntimePhase::Preparing,
+            None,
+            None,
+            Some(epoch),
+        );
+        for name in ["config.json", "routing.json"] {
+            let _ = std::fs::remove_file(super::get_sing_box_home().join(name));
+        }
+
+        let result = super::start_locked(&state, crate::models::ProxyMode::Pool, epoch).await;
+
+        let error = result.unwrap_err().to_string();
+        let runtime = state
+            .runtime_status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        assert_eq!(runtime.phase, super::RuntimePhase::Failed);
+        assert_eq!(runtime.error.as_deref(), Some(error.as_str()));
+    }
+
+    #[tokio::test]
+    async fn superseded_start_leaves_the_newer_state_untouched() {
+        let _lock = crate::test_support::runtime_dir_lock().lock().await;
+        let state = crate::test_support::app_state(crate::models::Config::default());
+        let epoch = state
+            .runtime_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        crate::test_support::write_pool_runtime_plan(epoch).await;
+        let newer_epoch = super::routing::supersede(&state);
+        super::routing::status_with_epoch(
+            &state,
+            super::RuntimePhase::Starting,
+            None,
+            None,
+            Some(newer_epoch),
+        );
+
+        let result = super::start_locked(&state, crate::models::ProxyMode::Pool, epoch).await;
+
+        assert!(result.unwrap_err().to_string().contains("START_CANCELLED"));
+        let runtime = state
+            .runtime_status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        assert_eq!(runtime.phase, super::RuntimePhase::Starting);
+        assert_eq!(runtime.phase_epoch, Some(newer_epoch));
+        assert_eq!(runtime.error, None);
+    }
+
+    #[tokio::test]
+    async fn already_running_leaves_phase_and_error_untouched() {
+        let _lock = crate::test_support::runtime_dir_lock().lock().await;
+        let state = crate::test_support::app_state(crate::models::Config::default());
+        let epoch = state
+            .runtime_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        crate::test_support::fake_core(&state).await;
+        super::routing::status(
+            &state,
+            super::RuntimePhase::Failed,
+            None,
+            Some("existing error".into()),
+        );
+
+        let result = super::start_locked(&state, crate::models::ProxyMode::Pool, epoch).await;
+
+        assert!(matches!(
+            result,
+            Err(crate::error::AppError::AlreadyRunning)
+        ));
+        let runtime = state
+            .runtime_status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        assert_eq!(runtime.phase, super::RuntimePhase::Failed);
+        assert_eq!(runtime.error.as_deref(), Some("existing error"));
+        assert!(super::stop_locked(&state).await.is_none());
     }
 }

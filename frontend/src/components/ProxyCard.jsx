@@ -5,6 +5,7 @@ import {
   classNames,
   formatDelay,
   getDelayTone,
+  serviceState,
   protocolLabel
 } from '../utils.js'
 import { useI18n } from '../i18n.jsx'
@@ -139,7 +140,8 @@ export function ProxyCard({
     || (status.running && !autoSwitch && nodeCount < 2)
   const healthNode = health.node || primaryGroup?.now || ''
   const healthActive = health.active || primaryGroup?.now || ''
-  const unhealthy = health.state === 'down' || health.state === 'all_down'
+  const state = serviceState(status)
+  const unhealthy = state === 'nodeDown'
   let healthMessage = null
   if (health.state === 'down') {
     healthMessage = autoSwitch
@@ -156,7 +158,7 @@ export function ProxyCard({
 
   return (
     <SectionCard
-      className="proxy-card"
+      className={classNames('proxy-card', state)}
       bodyClassName="panel-body-tight"
       header={
         <div className="section-header">
@@ -185,10 +187,12 @@ export function ProxyCard({
         onClick={() => primaryGroup?.now && onTestDelay(primaryGroup.now)}
         disabled={!interactive || !primaryGroup?.now || isTestingCurrent || Boolean(progress)}
       >
-        <div className="banner-icon-wrap"><span className={classNames('banner-dot', unhealthy && 'danger')} /></div>
+        <div className="banner-icon-wrap">
+          <span className={classNames('banner-dot', unhealthy ? 'danger' : state !== 'running' && 'inactive')} />
+        </div>
         <div className="banner-copy">
           <span className="banner-label">{t('proxy.currentNode')}</span>
-          <strong>{primaryGroup?.now || t('proxy.unselected')}</strong>
+          <strong>{primaryGroup?.now || t(state === 'unresponsive' ? 'proxy.unknown' : 'proxy.unselected')}</strong>
           <span className="banner-meta">
             {currentNodeMeta
               ? `${currentNodeMeta.server}:${currentNodeMeta.server_port} · ${protocolLabel(currentNodeMeta.node_type)}`
@@ -207,7 +211,7 @@ export function ProxyCard({
 
       {setupMessage && <div className="proxy-setup-note" role="status">{setupMessage}</div>}
 
-      {healthMessage && (
+      {healthMessage && (unhealthy || state === 'running') && (
         <div className={classNames('node-health-banner', unhealthy && 'danger')} role="status">
           <span>{healthMessage}</span>
           {(health.state === 'all_down' || (health.state === 'down' && !autoSwitch)) && fastestButton}

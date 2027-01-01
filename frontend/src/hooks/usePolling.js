@@ -8,6 +8,7 @@ import { POLL_INTERVAL } from '../utils.js'
 export function usePolling(tasks, enabled = true) {
   const tasksRef = useRef(tasks)
   const timerRef = useRef(null)
+  const running = useRef(new Set())
 
   // 保持 tasksRef 最新，避免定时器重建
   useEffect(() => {
@@ -17,11 +18,16 @@ export function usePolling(tasks, enabled = true) {
   const runTasks = useCallback(() => {
     const currentTasks = tasksRef.current
     if (Array.isArray(currentTasks)) {
-      currentTasks.forEach(task => {
+      currentTasks.forEach(async task => {
+        if (running.current.has(task)) return
+        running.current.add(task)
         try {
-          task()
+          const result = task()
+          if (result?.then) await result
         } catch {
           // ignore individual task errors
+        } finally {
+          running.current.delete(task)
         }
       })
     }
