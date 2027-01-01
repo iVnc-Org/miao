@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -60,7 +61,7 @@ pub struct StoredSub {
     pub parse_details: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parse_warning: Option<String>,
-    /// 上次成功抓取的时间，仅用于展示。
+    /// 上次成功抓取的时间，格式为 @ 加 Unix 秒数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<String>,
     /// 最近一次抓取尝试失败。下面的 `nodes` 是上一次成功的结果，仍然有效。
@@ -80,6 +81,13 @@ pub struct StoredSub {
 pub struct StoredNode {
     pub name: String,
     pub outbound: serde_json::Value,
+}
+
+pub fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 impl SubNodeStore {
@@ -181,39 +189,41 @@ impl SubNodeStore {
         entry.failure = failure;
     }
 
+    pub fn fetched_at(&self, url: &str) -> Option<&str> {
+        self.subs.get(url)?.fetched_at.as_deref()
+    }
+
+    pub fn fetched_secs(&self, url: &str) -> Option<u64> {
+        self.fetched_at(url)?.strip_prefix('@')?.parse().ok()
+    }
+
     pub fn status_for(&self, url: &str) -> SubStatus {
-        match self.subs.get(url) {
-            Some(entry) if entry.stale => SubStatus {
-                url: url.to_string(),
-                name: entry.name.clone(),
-                local: entry.content.is_some() || is_local_subscription(url),
-                state: SubState::Expired,
-                node_count: entry.nodes.len(),
-                details: entry.parse_details.clone(),
-                failure: entry.failure.clone(),
-                error: None,
-            },
-            Some(entry) => SubStatus {
-                url: url.to_string(),
-                name: entry.name.clone(),
-                local: entry.content.is_some() || is_local_subscription(url),
-                state: SubState::Cached,
-                node_count: entry.nodes.len(),
-                details: entry.parse_details.clone(),
-                failure: None,
-                error: entry.parse_warning.clone(),
-            },
-            None => SubStatus {
-                url: url.to_string(),
-                name: None,
-                local: is_local_subscription(url),
-                state: SubState::Pending,
-                node_count: 0,
-                details: vec![],
-                failure: None,
-                error: None,
-            },
+        let mut status = SubStatus {
+            url: url.to_string(),
+            name: None,
+            local: is_local_subscription(url),
+            state: SubState::Pending,
+            node_count: 0,
+            fetched_at: self.fetched_secs(url),
+            updated_secs: None,
+            details: vec![],
+            failure: None,
+            error: None,
+        };
+        if let Some(entry) = self.subs.get(url) {
+            status.name = entry.name.clone();
+            status.local |= entry.content.is_some();
+            status.node_count = entry.nodes.len();
+            status.details = entry.parse_details.clone();
+            if entry.stale {
+                status.state = SubState::Expired;
+                status.failure = entry.failure.clone();
+            } else {
+                status.state = SubState::Cached;
+                status.error = entry.parse_warning.clone();
+            }
         }
+        status
     }
 }
 

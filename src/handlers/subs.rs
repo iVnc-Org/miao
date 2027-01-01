@@ -12,14 +12,14 @@ use crate::services::{
     config::{
         answer_is_only_notice_nodes, apply_persistent_config_change,
         apply_persistent_config_change_with_epoch, fetch_subscription_nodes,
-        persist_subscription_change_without_runtime, refresh_subscriptions_runtime, sing_box_pid,
-        SubFetchPolicy,
+        persist_subscription_change_without_runtime, refresh_subscriptions_runtime, save_config_to,
+        sing_box_pid, SubFetchPolicy,
     },
     runtime,
     singbox::sing_box_is_running,
     sub_nodes::{
-        hydrate_sub_status, is_local_subscription, load_sub_nodes, save_sub_nodes, StoredNode,
-        LOCAL_SUBSCRIPTION_PREFIX,
+        hydrate_sub_status, is_local_subscription, load_sub_nodes, save_sub_nodes, unix_seconds,
+        StoredNode, SubNodeStore, LOCAL_SUBSCRIPTION_PREFIX,
     },
     subscription::{parse_subscription_text, subscription_host_label},
 };
@@ -66,24 +66,55 @@ fn apply_error_status(error: &crate::error::AppError) -> StatusCode {
 const MAX_PASTED_SUBSCRIPTION_BYTES: usize = 1024 * 1024;
 const MAX_SUBSCRIPTION_NAME_CHARS: usize = 80;
 
+pub async fn set_sub_schedule(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> HandlerResult {
+    let invalid = || {
+        status_error(
+            StatusCode::BAD_REQUEST,
+            "Expected hours from 1 to 720 or null",
+        )
+    };
+    let Json(body) = body.map_err(|_| invalid())?;
+    let hours = match body.get("hours").ok_or_else(invalid)? {
+        serde_json::Value::Null => None,
+        value => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (1..=crate::models::config::MAX_SUB_UPDATE_HOURS).contains(n))
+                .ok_or_else(invalid)?,
+        ),
+    };
+    let _config_update = state.config_update.lock().await;
+    let mut config = state.config.read().await.clone();
+    if config.sub_update_hours != hours {
+        config.sub_update_hours = hours;
+        save_config_to(&state.config_path, &config)
+            .await
+            .map_err(|error| status_error(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+        *state.config.write().await = config;
+    }
+    Ok(success_no_data("Subscription schedule saved"))
+}
+
 pub async fn get_subs(State(state): State<Arc<AppState>>) -> Json<ApiResponse<Vec<SubStatus>>> {
     let config = state.config.read().await;
     let status_map = state.sub_status.lock().await;
-
-    let subs_with_status: Vec<SubStatus> = config
+    let now = unix_seconds();
+    let subs_with_status = config
         .subs
         .iter()
         .map(|url| {
-            status_map.get(url).cloned().unwrap_or(SubStatus {
-                url: url.clone(),
-                name: None,
-                local: is_local_subscription(url),
-                state: SubState::Pending,
-                node_count: 0,
-                details: vec![],
-                failure: None,
-                error: None,
-            })
+            let mut status = status_map
+                .get(url)
+                .cloned()
+                .unwrap_or_else(|| SubNodeStore::default().status_for(url));
+            if !status.local {
+                status.updated_secs = status.fetched_at.and_then(|time| now.checked_sub(time));
+            }
+            status
         })
         .collect();
 
@@ -135,7 +166,7 @@ fn sub_failure_message(failure: &SubFailure) -> String {
         },
         SubFailureKind::NodeDead => {
             let node = failure.node.as_deref().unwrap_or("当前节点");
-            format!("当前节点「{node}」没有响应，请切换节点后再刷新")
+            format!("当前节点「{node}」没有响应，请切换节点后再刷新；若所有节点都没有响应，请先停止代理再刷新")
         }
         SubFailureKind::NoNetwork => "当前网络不通，请检查网络连接".to_string(),
         SubFailureKind::Local => "本地订阅内容缺失或不可读".to_string(),
@@ -143,26 +174,14 @@ fn sub_failure_message(failure: &SubFailure) -> String {
     }
 }
 
-async fn insert_ok_sub_status(
-    state: &Arc<AppState>,
-    url: String,
-    node_count: usize,
-    error: Option<String>,
-    details: Vec<String>,
-) {
-    state.sub_status.lock().await.insert(
-        url.clone(),
-        SubStatus {
-            url,
-            name: None,
-            local: false,
-            state: SubState::Ok,
-            node_count,
-            failure: None,
-            error,
-            details,
-        },
-    );
+async fn insert_ok_sub_status(state: &AppState, url: &str, store: &SubNodeStore) {
+    let mut status = store.status_for(url);
+    status.state = SubState::Ok;
+    state
+        .sub_status
+        .lock()
+        .await
+        .insert(url.to_string(), status);
 }
 
 pub async fn add_sub(
@@ -235,8 +254,8 @@ pub async fn add_sub(
             .subs
             .get_mut(&req.url)
             .expect("staged subscription");
-        entry.parse_warning = fetched.parse_warning.clone();
-        entry.parse_details = fetched.details.clone();
+        entry.parse_warning = fetched.parse_warning;
+        entry.parse_details = fetched.details;
     }
     save_sub_nodes(&staged_store)
         .await
@@ -269,22 +288,7 @@ pub async fn add_sub(
         return Err(status_error(apply_error_status(&apply_error), apply_error));
     }
 
-    state.sub_status.lock().await.insert(
-        req.url.clone(),
-        SubStatus {
-            url: req.url,
-            name: None,
-            local: false,
-            state: SubState::Ok,
-            node_count: staged_store
-                .subs
-                .get(&new_config.subs[new_config.subs.len() - 1])
-                .map_or(0, |entry| entry.nodes.len()),
-            failure: None,
-            error: fetched.parse_warning,
-            details: fetched.details,
-        },
-    );
+    insert_ok_sub_status(&state, &req.url, &staged_store).await;
     if should_start {
         if let Err(error) = record_successful_subscription_start(&state, epoch).await {
             return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, error));
@@ -354,7 +358,6 @@ pub async fn add_sub_content(
         .zip(parsed.outbounds)
         .map(|(name, outbound)| StoredNode { name, outbound })
         .collect();
-    let node_count = nodes.len();
 
     let epoch = crate::services::routing::supersede(&state);
     let _config_update = state.config_update.lock().await;
@@ -381,13 +384,13 @@ pub async fn add_sub_content(
         ));
     }
     let mut staged_store = previous_store.clone();
-    staged_store.record_local_success(&source, name.clone(), content, nodes, None);
+    staged_store.record_local_success(&source, name, content, nodes, None);
     let staged_entry = staged_store
         .subs
         .get_mut(&source)
         .expect("staged local subscription");
-    staged_entry.parse_details = details.clone();
-    staged_entry.parse_warning = parse_warning.clone();
+    staged_entry.parse_details = details;
+    staged_entry.parse_warning = parse_warning;
     save_sub_nodes(&staged_store)
         .await
         .map_err(|error| status_error(StatusCode::INTERNAL_SERVER_ERROR, error))?;
@@ -417,19 +420,7 @@ pub async fn add_sub_content(
         return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, apply_error));
     }
 
-    state.sub_status.lock().await.insert(
-        source.clone(),
-        SubStatus {
-            url: source,
-            name,
-            local: true,
-            state: SubState::Ok,
-            node_count,
-            failure: None,
-            error: parse_warning,
-            details,
-        },
-    );
+    insert_ok_sub_status(&state, &source, &staged_store).await;
     if should_start {
         if let Err(error) = record_successful_subscription_start(&state, epoch).await {
             return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, error));
@@ -578,8 +569,8 @@ pub async fn replace_sub(
             .subs
             .get_mut(&req.new_url)
             .expect("staged replacement");
-        entry.parse_warning = fetched.parse_warning.clone();
-        entry.parse_details = fetched.details.clone();
+        entry.parse_warning = fetched.parse_warning;
+        entry.parse_details = fetched.details;
     }
 
     let mut new_config = old_config.clone();
@@ -601,10 +592,6 @@ pub async fn replace_sub(
     };
     let core_undisturbed =
         (!was_running || sing_box_is_running(&state).await) && initial_pid == current_pid;
-    let node_count = staged_store
-        .subs
-        .get(&req.new_url)
-        .map_or(0, |entry| entry.nodes.len());
     if !nodes_changed && core_undisturbed {
         if let Err(error) =
             persist_subscription_change_without_runtime(&state, &new_config, &staged_store).await
@@ -612,14 +599,7 @@ pub async fn replace_sub(
             hydrate_sub_status(&state, &old_config.subs).await;
             return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, error));
         }
-        insert_ok_sub_status(
-            &state,
-            req.new_url.clone(),
-            node_count,
-            fetched.parse_warning.clone(),
-            fetched.details.clone(),
-        )
-        .await;
+        insert_ok_sub_status(&state, &req.new_url, &staged_store).await;
         return Ok(success_no_data(format!(
             "Subscription replaced{}",
             restoring_proxy_suffix(&state).await
@@ -653,14 +633,7 @@ pub async fn replace_sub(
         return Err(status_error(apply_error_status(&apply_error), apply_error));
     }
 
-    insert_ok_sub_status(
-        &state,
-        req.new_url.clone(),
-        node_count,
-        fetched.parse_warning,
-        fetched.details,
-    )
-    .await;
+    insert_ok_sub_status(&state, &req.new_url, &staged_store).await;
     if should_start {
         if let Err(error) = record_successful_subscription_start(&state, epoch).await {
             return Err(status_error(StatusCode::INTERNAL_SERVER_ERROR, error));
@@ -777,8 +750,7 @@ pub async fn refresh_subs(State(state): State<Arc<AppState>>) -> HandlerResult<R
     }
     // Refreshing subscriptions is not first setup: a stopped core stays stopped.
     let was_running = sing_box_is_running(&state).await;
-    // 唯一会全量联网的路径。链接大概率已经过期，那不是错误：
-    // 抓不动就继续用缓存里的节点，并把真实原因交给面板。
+    // 手动刷新全部订阅。抓不动就继续用缓存里的节点，并把真实原因交给面板。
     let result = refresh_subscriptions_runtime(&config_clone, &state, was_running, epoch).await;
     match result {
         Ok(refresh) => {
@@ -1157,6 +1129,63 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Failed to apply config change; rolled back to previous config: new config invalid"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_subs_ages_successful_and_retained_nodes_at_response_time() {
+        let urls: Vec<String> = ["a", "b", "unknown", "future", "content://local"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let state = app_state(Config {
+            subs: urls.clone(),
+            ..Default::default()
+        });
+        let mut store = super::SubNodeStore::default();
+        for (url, time) in
+            urls.iter()
+                .zip(["@10", "@20", "invalid", "@18446744073709551615", "@30"])
+        {
+            store.record_success(url, rollback_nodes(), Some(time.into()));
+        }
+        store.record_failure_reason(
+            "b",
+            "timeout".into(),
+            Some(crate::models::SubFailure::new(
+                crate::models::SubFailureKind::Timeout,
+            )),
+        );
+        for url in &urls {
+            state
+                .sub_status
+                .lock()
+                .await
+                .insert(url.clone(), store.status_for(url));
+        }
+        let before = super::unix_seconds();
+        let Json(response) = get_subs(State(state)).await;
+        let after = super::unix_seconds();
+        let rows = serde_json::to_value(response.data.unwrap()).unwrap();
+        for (index, time) in [10, 20].into_iter().enumerate() {
+            let age = rows[index]["updated_secs"].as_u64().unwrap();
+            assert!((before..=after).contains(&(age + time)));
+            assert!(rows[index].get("fetched_at").is_none());
+        }
+        assert_eq!(rows[1]["failure"]["kind"], "timeout");
+        assert_eq!(rows[1]["node_count"], 1);
+        for index in 2..5 {
+            assert!(rows[index].get("updated_secs").is_none());
+        }
+    }
+
+    #[test]
+    fn dead_node_explains_how_to_refresh_if_all_nodes_fail() {
+        let mut failure = crate::models::SubFailure::new(crate::models::SubFailureKind::NodeDead);
+        failure.node = Some("A".into());
+        assert_eq!(
+            super::sub_failure_message(&failure),
+            "当前节点「A」没有响应，请切换节点后再刷新；若所有节点都没有响应，请先停止代理再刷新"
         );
     }
 

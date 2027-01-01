@@ -995,6 +995,7 @@ mod tests {
             ("GET", "/api/status"),
             ("GET", "/api/nodes"),
             ("GET", "/api/subs"),
+            ("PUT", "/api/subs/schedule"),
             ("GET", "/api/share/endpoints"),
             ("POST", "/api/upgrade"),
             ("GET", "/api/upgrade"),

@@ -181,6 +181,29 @@ pub struct NodeHealth {
 }
 
 #[derive(Serialize)]
+pub struct SubUpdateStatus {
+    pub hours: Option<u32>,
+    pub next_secs: Option<u64>,
+    pub last: Option<SubUpdateAttempt>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubUpdateResult {
+    Updated,
+    Unchanged,
+    Failed,
+}
+
+#[derive(Serialize)]
+pub struct SubUpdateAttempt {
+    pub ago_secs: u64,
+    pub result: SubUpdateResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_lost: Option<SelectionLost>,
+}
+
+#[derive(Serialize)]
 pub struct StatusData {
     pub running: bool,
     pub initializing: bool,
@@ -188,6 +211,7 @@ pub struct StatusData {
     pub tun: super::config::TunConfig,
     pub runtime: crate::services::routing::RuntimeStatus,
     pub node_health: NodeHealth,
+    pub sub_update: SubUpdateStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,6 +280,10 @@ pub struct SubStatus {
     pub local: bool,
     pub state: SubState,
     pub node_count: usize,
+    #[serde(skip)]
+    pub fetched_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_secs: Option<u64>,
     pub details: Vec<String>,
     /// 上次抓取失败的原因；缺失表示原因未知（例如旧版本写出的缓存）。
     #[serde(skip_serializing_if = "Option::is_none")]

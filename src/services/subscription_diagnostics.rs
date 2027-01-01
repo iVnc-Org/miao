@@ -111,8 +111,10 @@ async fn probe_direct_delay(
     base: &str,
     timings: &FailoverTimings,
 ) -> ProbeVerdict {
+    // Clash silently replaces HTTP test URLs with gstatic. This IP has a valid
+    // HTTPS certificate and any HTTP status is enough to prove reachability.
     let endpoint = format!(
-        "{base}/proxies/direct/delay?timeout={}&url=http://{}/",
+        "{base}/proxies/direct/delay?timeout={}&url=https://{}/",
         timings.probe_timeout.as_millis(),
         DIRECT_REACHABILITY_HOST
     );
@@ -415,9 +417,11 @@ mod tests {
     async fn fake_delay(
         State(fake): State<FakeClash>,
         Path(tag): Path<String>,
-        Query(_query): Query<std::collections::HashMap<String, String>>,
+        Query(query): Query<std::collections::HashMap<String, String>>,
     ) -> (StatusCode, Json<Value>) {
+        assert!(query["url"].starts_with("https://"));
         let alive = if tag == "direct" {
+            assert_eq!(query["url"], "https://223.5.5.5/");
             fake.direct_alive
         } else {
             fake.node_alive

@@ -852,6 +852,26 @@ html[data-embed-mode='true'] .right-column {
 .subscription-entry .list-row {
     border-bottom: none;
 }
+.right-column:has(> .scheduled-subs-card) {
+    overflow-y: auto;
+}
+.right-column > .scheduled-subs-card {
+    flex-shrink: 0;
+}
+.subscription-schedule {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    padding-left: var(--switch-indent);
+}
+.subscription-schedule .auto-switch-control {
+    margin-left: calc(-1 * var(--switch-indent));
+}
+.subscription-schedule select {
+    font-size: 12px;
+}
 .subscription-replace-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto auto;
@@ -1791,6 +1811,9 @@ a.commit-badge:hover {
         overflow: hidden;
         min-height: min(52vh, 520px);
     }
+    .right-column:has(> .scheduled-subs-card) {
+        min-height: max-content;
+    }
 }
 @media (max-width: 840px) {
     .topbar-inner,
@@ -2045,6 +2068,7 @@ html[data-embed-mode='true'] .modal-card {
     color: var(--danger);
 }
 .auto-switch-row {
+    --switch-indent: 26px;
     flex-shrink: 0;
     padding: 10px 16px;
     border-bottom: 1px solid var(--border-soft);
@@ -2063,7 +2087,7 @@ html[data-embed-mode='true'] .modal-card {
     color: var(--accent);
 }
 .auto-switch-help {
-    margin: 4px 0 0 26px;
+    margin: 4px 0 0 var(--switch-indent);
     color: var(--text-muted);
     font-size: 11px;
     line-height: 1.5;

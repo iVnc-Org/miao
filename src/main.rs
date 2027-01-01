@@ -696,6 +696,7 @@ async fn main() -> AppResult<()> {
     services::version::watch_upgrade_recovery(app_state.clone());
     tokio::spawn(services::failover::run(app_state.clone()));
     services::supervisor::spawn(app_state.clone());
+    tokio::spawn(services::sub_schedule::run(app_state.clone()));
 
     // Start web server immediately so the panel is accessible during initialization
     let app = router::build_router(app_state.clone());
