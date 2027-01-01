@@ -16,7 +16,8 @@ use crate::state::{AppState, NodeHealthRuntime};
 use super::routing::RuntimePhase;
 
 pub(crate) const CONTROLLER_BASE: &str = "http://127.0.0.1:6262";
-const PROBE_URLS: [&str; 2] = ["https://www.gstatic.com/generate_204", "https://github.com"];
+pub(crate) const PROBE_URLS: [&str; 2] =
+    ["https://www.gstatic.com/generate_204", "https://github.com"];
 
 #[derive(Clone)]
 pub struct Timings {
@@ -1041,8 +1042,16 @@ pub(crate) async fn fetch_selector(
     base: &str,
     timings: &Timings,
 ) -> Option<SelectorState> {
+    fetch_group(client, &selector_url(base), timings).await
+}
+
+pub(crate) async fn fetch_group(
+    client: &reqwest::Client,
+    url: &str,
+    timings: &Timings,
+) -> Option<SelectorState> {
     let response = client
-        .get(selector_url(base))
+        .get(url)
         .timeout(timings.controller_timeout)
         .send()
         .await
@@ -1064,7 +1073,7 @@ pub(crate) async fn fetch_selector(
     Some(SelectorState { now, all })
 }
 
-async fn probe_once(
+pub(crate) async fn probe_once(
     client: &reqwest::Client,
     base: &str,
     node: &str,
@@ -1212,7 +1221,7 @@ async fn current_pid(state: &Arc<AppState>) -> Option<u32> {
     }
 }
 
-fn saved_proxy_name(proxy: Option<LastProxy>) -> Option<String> {
+pub(crate) fn saved_proxy_name(proxy: Option<LastProxy>) -> Option<String> {
     proxy.and_then(|proxy| (proxy.group == "proxy").then_some(proxy.name))
 }
 

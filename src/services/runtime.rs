@@ -120,9 +120,30 @@ async fn read_state(path: &std::path::Path, legacy_running: bool) -> RuntimeStat
 }
 
 pub async fn initialize_wanted_state(state: &AppState, report: RuntimeStateReport) {
+    let config = state.config.read().await;
+    if !config.subs.is_empty() || !config.nodes.is_empty() {
+        mark_setup_complete(state).await;
+    }
     let mut wanted = state.wanted_state.lock().await;
     wanted.state = report.state;
     wanted.unrecorded = report.unrecorded;
+}
+
+pub(crate) async fn mark_setup_complete(state: &AppState) -> bool {
+    let path = state
+        .wanted_state
+        .lock()
+        .await
+        .path
+        .with_file_name("first_setup");
+    // The empty file is the entire record. Exclusive creation also covers concurrent instances.
+    let Ok(file) = tokio::fs::File::create_new(&path).await else {
+        return false;
+    };
+    let Ok(dir) = tokio::fs::File::open(path.with_file_name(".")).await else {
+        return false;
+    };
+    file.sync_all().await.is_ok() && dir.sync_all().await.is_ok()
 }
 
 pub async fn wanted_state(state: &AppState) -> RuntimeState {

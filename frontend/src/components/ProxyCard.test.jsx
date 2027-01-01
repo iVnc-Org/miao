@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import { ProxyCard } from './ProxyCard.jsx'
 
@@ -24,7 +24,7 @@ const props = {
   currentNodeMeta: null,
   delays: {},
   testingNodes: {},
-  testingGroup: '',
+  progress: null,
   autoSwitchBusy: false,
   showToast: vi.fn(),
   onTestDelay: vi.fn(),
@@ -131,4 +131,60 @@ it('reports a failed save as a toast', async () => {
   )
   fireEvent.click(screen.getByRole('switch'))
   await waitFor(() => expect(showToast).toHaveBeenCalledWith('save failed', 'error'))
+})
+
+it('offers the same fastest action in the relevant health notices only', () => {
+  const onUseFastest = vi.fn()
+  for (const health of [{ state: 'down', auto_switch: false }, { state: 'all_down', auto_switch: true }]) {
+    const view = renderWithHealth(health, { onUseFastest })
+    fireEvent.click(within(screen.getByRole('status')).getByRole('button', { name: '使用最快节点' }))
+    view.unmount()
+  }
+  expect(onUseFastest).toHaveBeenCalledTimes(2)
+  const view = renderWithHealth({ state: 'down', auto_switch: true })
+  expect(within(screen.getByRole('status')).queryByRole('button')).toBeNull()
+  view.unmount()
+  renderWithHealth({ state: 'all_down' }, { primaryGroup: { now: 'a', all: ['a'] } })
+  expect(screen.queryByRole('button', { name: '使用最快节点' })).toBeNull()
+})
+
+const group = { now: 'HK Blue', all: ['HK Blue', 'blue US', 'HK Red', 'blue hk 2', 'A', 'B', 'C'] }
+const tileNames = () => [...document.querySelectorAll('.proxy-tile-top')].map((el) => el.title)
+
+it('searches all words ignoring case without changing the set being tested', () => {
+  const onTestGroupDelays = vi.fn()
+  const view = render(<ProxyCard {...props} primaryGroup={group} onTestGroupDelays={onTestGroupDelays} />)
+  const input = screen.getByRole('searchbox')
+  fireEvent.change(input, { target: { value: '  hK   BLUE  ' } })
+  expect(tileNames()).toEqual(['HK Blue', 'blue hk 2'])
+  expect(screen.getByText('2 / 7')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: '测试延迟' }))
+  expect(onTestGroupDelays).toHaveBeenCalledWith('proxy', group.all)
+  fireEvent.change(input, { target: { value: 'missing' } })
+  expect(screen.getByText('没有匹配的节点。')).toBeInTheDocument()
+  view.unmount()
+  render(<ProxyCard {...props} primaryGroup={group} />)
+  expect(screen.getByRole('searchbox')).toHaveValue('')
+})
+
+it('remembers a stable delay order and only reorders after a batch finishes', () => {
+  const delays = { 'HK Blue': -1, 'blue US': 85, 'HK Red': 33, 'blue hk 2': 33, C: -1 }
+  const renderCard = (extra) => <ProxyCard {...props} primaryGroup={group} delays={delays} {...extra} />
+  const view = render(renderCard())
+  expect(screen.getByRole('combobox')).toHaveDisplayValue('订阅顺序')
+  expect(tileNames()).toEqual(group.all)
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'delay' } })
+  const sorted = ['HK Red', 'blue hk 2', 'blue US', 'A', 'B', 'HK Blue', 'C']
+  expect(tileNames()).toEqual(sorted)
+  const next = { ...delays, C: 12 }
+  view.rerender(renderCard({ delays: next, progress: { count: 1, total: 7 } }))
+  expect(tileNames()).toEqual(sorted)
+  view.rerender(renderCard({ delays: next }))
+  expect(tileNames()).toEqual(['C', ...sorted.slice(0, -1)])
+  view.unmount()
+  render(renderCard())
+  expect(screen.getByRole('combobox')).toHaveDisplayValue('延迟')
+  expect(tileNames()).toEqual(sorted)
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'provider' } })
+  expect(tileNames()).toEqual(group.all)
 })

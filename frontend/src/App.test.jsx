@@ -1,0 +1,361 @@
+import { act, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, expect, it, vi } from 'vitest'
+import App from './App.jsx'
+import { AuthActionsContext } from './authActions.js'
+import { PrefsProvider } from './i18n.jsx'
+import { POLL_INTERVAL } from './utils.js'
+
+const special = '方向/😀 node'
+const nodes = ['a', special, 'c']
+const header = { total: 3, now: 'a', saved: null }
+const encode = (lines) => new TextEncoder().encode(lines.map((line) => JSON.stringify(line) + '\n').join(''))
+const poll = () => act(async () => { await vi.advanceTimersByTimeAsync(POLL_INTERVAL) })
+const click = (name) => fireEvent.click(screen.getByRole('button', { name }))
+const tile = (name) => screen.getByTitle(name).closest('.proxy-tile')
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  window.localStorage.removeItem('miao.delay-results.v1')
+  window.history.replaceState(null, '', '/')
+})
+
+async function panel({ setup, running = true, members = nodes, pending } = {}) {
+  vi.useFakeTimers()
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  vi.stubGlobal('WebSocket', class { close() {} })
+  const api = {
+    status: { running, mode: 'global', pid: running ? 11 : null },
+    members,
+    writes: [],
+    current: 'a',
+    async send(...lines) {
+      await act(async () => api.stream.enqueue(encode(lines)))
+    },
+    async finish(delays = [160, 34, null]) {
+      await api.send(header, ...nodes.map((name, i) => ({ name, delay: delays[i] })), { done: true })
+    },
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (url, opts = {}) => {
+    if (pending?.[url]) await pending[url]
+    const body = opts.body && JSON.parse(opts.body)
+    if (opts.method && opts.method !== 'GET') api.writes.push([opts.method, url, body])
+    if (url === '/api/delays') {
+      if (api.delayError) return new Response(null, { status: 502 })
+      return new Response(new ReadableStream({ start(controller) { api.stream = controller } }))
+    }
+    if (url === '/api/clash/proxies/proxy') {
+      if (body.if_unchanged && api.switchResponse) return api.switchResponse
+      api.current = body.name
+      return new Response(null, { status: 204 })
+    }
+    if (url === '/api/clash/proxies') {
+      if (api.proxyError) throw new Error('Controller unavailable')
+      return Response.json({ proxies: { proxy: { type: 'Selector', all: api.members, now: api.current } } })
+    }
+    if (opts.method === 'POST' && ['/api/subs', '/api/subs/content'].includes(url)) {
+      if (!api.starting) api.status = { ...api.status, running: true, pid: 11 }
+      return Response.json({ success: true, message: 'Subscription added and sing-box started', data: setup })
+    }
+    if (url === '/api/subs' && api.subsRefresh) await api.subsRefresh
+    const data = {
+      '/api/status': api.status,
+      '/api/subs': api.status.running ? [{ url: 'https://example.org/sub', node_count: 3 }] : [],
+      '/api/proxies': { nodes: api.status.running ? nodes.map((tag) => ({ tag })) : [] },
+      '/api/nodes': [],
+      '/api/vps/deployments': [],
+      '/api/upgrade': {},
+      '/api/version': {},
+    }
+    return Response.json({ success: true, data: data[url] })
+  }))
+
+  await act(async () => {
+    render(<PrefsProvider><AuthActionsContext.Provider value={{}}><App /></AuthActionsContext.Provider></PrefsProvider>)
+  })
+  expect(api.writes).toEqual([])
+  return api
+}
+
+const delayRequest = (names) => ['POST', '/api/delays', { names }]
+const testRequest = delayRequest(nodes)
+const fastestPut = ['PUT', '/api/clash/proxies/proxy', { name: special, if_unchanged: { now: 'a', saved: null } }]
+
+it('reads live proxies as soon as status is running without blocking the initial dashboard', async () => {
+  const status = Promise.withResolvers()
+  const subs = Promise.withResolvers()
+  const proxies = Promise.withResolvers()
+  await panel({ pending: {
+    '/api/status': status.promise,
+    '/api/subs': subs.promise,
+    '/api/clash/proxies': proxies.promise,
+  } })
+  const proxyReads = () => fetch.mock.calls.filter(([url]) => url === '/api/clash/proxies').length
+  expect(fetch).toHaveBeenCalledWith('/api/subs')
+  expect(proxyReads()).toBe(0)
+  await act(async () => status.resolve())
+  expect(proxyReads()).toBe(1)
+  await act(async () => subs.resolve())
+  expect(tile('a')).toHaveAttribute('aria-disabled', 'true')
+  await act(async () => proxies.resolve())
+  expect(tile('a')).toHaveClass('active')
+  expect(tile('a')).toHaveAttribute('aria-disabled', 'false')
+  await poll()
+  expect(proxyReads()).toBe(2)
+})
+
+it('shows results and progress from a single stream split inside a UTF-8 character', async () => {
+  const api = await panel()
+  click('测试延迟')
+  const bytes = encode([header, { name: special, delay: 34 }])
+  const split = bytes.indexOf(0xf0) + 2
+  await act(async () => api.stream.enqueue(bytes.slice(0, split)))
+  expect(screen.getByText('测试中 0/3')).toBeInTheDocument()
+  await act(async () => api.stream.enqueue(bytes.slice(split)))
+  expect(tile(special)).toHaveTextContent('34 ms')
+  expect(screen.getByText('测试中 1/3')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '使用最快节点' })).toBeDisabled()
+  await api.send({ name: 'c', delay: null }, { name: 'a', delay: 180 }, { done: true })
+  expect(tile('c')).toHaveTextContent('超时')
+  expect(screen.getByRole('button', { name: '测试延迟' })).toBeEnabled()
+  expect(api.writes).toEqual([testRequest])
+})
+
+it('uses only this run and saves the fastest once, conditional on the stream header', async () => {
+  window.localStorage.setItem('miao.delay-results.v1', JSON.stringify({ c: 1 }))
+  const api = await panel()
+  click('使用最快节点')
+  await api.finish()
+  expect(api.writes).toEqual([testRequest, fastestPut])
+  expect(tile(special)).toHaveClass('active')
+  expect(screen.getByText(`已选用最快的节点「${special}」(34 ms)`)).toBeInTheDocument()
+})
+
+const many = [...nodes, ...Array.from({ length: 198 }, (_, i) => `member-${i}`)]
+const batches = [many.slice(0, 100), many.slice(100, 200), many.slice(200)]
+const batchLines = (names, selection = {}) => [
+  { ...header, total: names.length, ...selection },
+  ...names.map((name) => ({ name, delay: name === special ? 34 : 100 })),
+  { done: true },
+]
+
+async function startBatches() {
+  const api = await panel({ members: [...many, special] })
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: '方向' } })
+  click('使用最快节点')
+  return api
+}
+
+it('tests distinct names in consecutive batches and keeps progress and the fastest across all of them', async () => {
+  const api = await startBatches()
+  const selection = { saved: 'c' }
+  expect(api.writes).toEqual([delayRequest(batches[0])])
+  await api.send(...batchLines(batches[0], selection))
+  expect(api.writes).toEqual(batches.slice(0, 2).map(delayRequest))
+  expect(screen.getByText('测试中 100/201')).toBeInTheDocument()
+  const second = batchLines(batches[1], selection)
+  await api.send(...second.slice(0, 2))
+  expect(screen.getByText('测试中 101/201')).toBeInTheDocument()
+  await api.send(...second.slice(2))
+  expect(api.writes).toEqual(batches.map(delayRequest))
+  expect(screen.getByText('测试中 200/201')).toBeInTheDocument()
+  await api.send(...batchLines(batches[2], selection))
+  expect(api.writes.slice(3)).toEqual([
+    ['PUT', '/api/clash/proxies/proxy', { name: special, if_unchanged: { now: 'a', saved: 'c' } }],
+  ])
+})
+
+it.each([{ now: 'c' }, { saved: 'a' }])('drops the switch when an intermediate header changes to %o', async (change) => {
+  const api = await startBatches()
+  await api.send(...batchLines(batches[0]))
+  await api.send(...batchLines(batches[1], change))
+  await api.send(...batchLines(batches[2]))
+  expect(api.writes).toEqual(batches.map(delayRequest))
+  expect(tile(special)).toHaveTextContent('34 ms')
+  expect(document.querySelector('.toast')).toBeNull()
+})
+
+it('stops after a failed batch, retaining earlier results and restoring untested nodes', async () => {
+  const last = many.at(-1)
+  window.localStorage.setItem('miao.delay-results.v1', JSON.stringify({ [last]: 92 }))
+  const api = await startBatches()
+  api.delayError = true
+  await api.send(...batchLines(batches[0]))
+  expect(api.writes).toEqual(batches.slice(0, 2).map(delayRequest))
+  expect(tile(special)).toHaveTextContent('34 ms')
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: last } })
+  expect(tile(last)).toHaveTextContent('92 ms')
+  expect(document.querySelector('.toast.error')).toHaveTextContent('节点延迟测试未完成')
+})
+
+it('reports an already fastest node and avoids switching on a tie', async () => {
+  const api = await panel()
+  click('使用最快节点')
+  await api.send(header, { name: special, delay: 14 }, { name: 'a', delay: 14 }, { name: 'c', delay: 30 }, { done: true })
+  expect(screen.getByText('当前已是最快的节点「a」(14 ms)')).toBeInTheDocument()
+  expect(api.writes).toEqual([testRequest])
+})
+
+it('drops the decision even when the user clicks the current node while it is being tested', async () => {
+  const api = await panel()
+  click('使用最快节点')
+  fireEvent.click(tile('a'))
+  await api.finish()
+  expect(api.writes).toEqual([testRequest, ['PUT', '/api/clash/proxies/proxy', { name: 'a' }]])
+  expect(screen.getByText('已切换到 a')).toBeInTheDocument()
+  expect(screen.queryByText(/已选用最快/)).toBeNull()
+})
+
+it('waits for the automatic PUT before sending a click and never publishes the superseded result', async () => {
+  const api = await panel()
+  const pending = Promise.withResolvers()
+  api.switchResponse = pending.promise
+  click('使用最快节点')
+  await api.finish()
+  fireEvent.click(tile('c'))
+  expect(api.writes).toEqual([testRequest, fastestPut])
+  await act(async () => pending.resolve(new Response(null, { status: 204 })))
+  expect(api.writes).toEqual([testRequest, fastestPut, ['PUT', '/api/clash/proxies/proxy', { name: 'c' }]])
+  expect(tile('c')).toHaveClass('active')
+  expect(screen.getByText('已切换到 c')).toBeInTheDocument()
+  expect(screen.queryByText(/已选用最快/)).toBeNull()
+})
+
+it('quietly drops a 409 from a competing selection', async () => {
+  const api = await panel()
+  api.switchResponse = new Response(null, { status: 409 })
+  click('使用最快节点')
+  await api.finish()
+  expect(api.writes).toEqual([testRequest, fastestPut])
+  expect(document.querySelector('.toast')).toBeNull()
+  expect(tile('a')).toHaveClass('active')
+})
+
+it.each(['selection', 'mode', 'restart', 'stop'])('does not switch across a change of %s', async (change) => {
+  const api = await panel()
+  click('使用最快节点')
+  if (change === 'selection') api.current = 'c'
+  if (change === 'mode') api.status.mode = 'pool'
+  if (change === 'restart') api.status.pid++
+  if (change === 'stop') api.status.running = false
+  if (change !== 'restart') await poll()
+  await api.finish()
+  expect(api.writes).toEqual([testRequest])
+})
+
+it('keeps received results and restores untested values on a truncated stream', async () => {
+  window.localStorage.setItem('miao.delay-results.v1', JSON.stringify({ a: 91 }))
+  const api = await panel()
+  click('使用最快节点')
+  await api.send(header, { name: special, delay: 2 })
+  await act(async () => api.stream.close())
+  expect(api.writes).toEqual([testRequest])
+  expect(tile('a')).toHaveTextContent('91 ms')
+  expect(tile(special)).toHaveTextContent('2 ms')
+  expect(tile('c')).toHaveTextContent('--')
+  expect(document.querySelector('.toast.error')).toHaveTextContent('节点延迟测试未完成')
+})
+
+async function addSubscription(content = false) {
+  click('添加订阅')
+  if (content) {
+    click('粘贴内容')
+    fireEvent.change(screen.getByLabelText('订阅内容'), { target: { value: 'c3M6Ly9leGFtcGxl' } })
+  } else {
+    fireEvent.change(screen.getByPlaceholderText('https://example.com/subscription'), { target: { value: 'https://example.org/sub' } })
+  }
+  await act(async () => click('添加'))
+}
+
+it('runs once after initial setup in the embedded panel and keeps the note until the node changes', async () => {
+  window.history.replaceState(null, '', '/panel/?embed=1')
+  const api = await panel({ running: false, setup: { first_setup: true } })
+  await addSubscription()
+  expect(document.documentElement).toHaveAttribute('data-embed-mode', 'true')
+  expect(document.querySelector('.proxy-setup-note')).toHaveTextContent(/正在测试所有节点.*点击节点/)
+  await api.finish()
+  await poll()
+  await poll()
+  expect(api.writes.slice(1)).toEqual([testRequest, fastestPut])
+  expect(document.querySelector('.proxy-setup-note')).toHaveTextContent(`已选用最快的节点「${special}」(34 ms)`)
+  await act(async () => fireEvent.click(tile('c')))
+  expect(document.querySelector('.proxy-setup-note')).toBeNull()
+})
+
+it('waits for a live node list after a failed first read and starts setup only once', async () => {
+  const api = await panel({ running: false, setup: { first_setup: true } })
+  api.proxyError = true
+  await addSubscription()
+  expect(api.writes.slice(1)).toEqual([])
+  api.proxyError = false
+  api.members = []
+  await poll()
+  expect(api.writes.slice(1)).toEqual([])
+  api.members = nodes
+  await poll()
+  expect(api.writes.slice(1)).toEqual([testRequest])
+  await api.finish()
+  await poll()
+  expect(api.writes.slice(1)).toEqual([testRequest, fastestPut])
+})
+
+it('keeps the setup request until the service reports running', async () => {
+  const api = await panel({ running: false, setup: { first_setup: true } })
+  api.starting = true
+  await addSubscription()
+  await poll()
+  expect(api.writes.slice(1)).toEqual([])
+  api.status.running = true
+  api.status.pid = 11
+  await poll()
+  await poll()
+  expect(api.writes.slice(1)).toEqual([testRequest])
+  await api.finish()
+  expect(api.writes.slice(1)).toEqual([testRequest, fastestPut])
+})
+
+it.each(['mode', 'stop'])('clears waiting setup on a %s change before the list arrives', async (change) => {
+  const api = await panel({ running: false, setup: { first_setup: true } })
+  api.proxyError = true
+  await addSubscription()
+  if (change === 'mode') api.status.mode = 'pool'
+  else api.status.running = false
+  await poll()
+  api.status.running = true
+  api.status.mode = 'global'
+  api.proxyError = false
+  await poll()
+  await poll()
+  expect(tile('a')).toHaveClass('active')
+  expect(api.writes.slice(1)).toEqual([])
+})
+
+it('lets a click cancel setup while the subscription views are refreshing', async () => {
+  const api = await panel({ running: false, setup: { first_setup: true } })
+  const refresh = Promise.withResolvers()
+  api.subsRefresh = refresh.promise
+  await addSubscription()
+  await act(async () => fireEvent.click(tile('c')))
+  await act(async () => refresh.resolve())
+  await poll()
+  expect(api.writes.slice(1)).toEqual([['PUT', '/api/clash/proxies/proxy', { name: 'c' }]])
+})
+
+it('keeps the selection and explains when none answered during content setup', async () => {
+  const api = await panel({ running: false, setup: { first_setup: true } })
+  await addSubscription(true)
+  await api.finish([null, null, null])
+  expect(api.writes.slice(1)).toEqual([testRequest])
+  expect(tile('a')).toHaveClass('active')
+  expect(document.querySelector('.proxy-setup-note')).toHaveTextContent('3 个节点均未响应')
+  expect(screen.getAllByText(/3 个节点均未响应/)).toHaveLength(2)
+})
+
+it('never starts a test for an ordinary subscription response', async () => {
+  const api = await panel({ running: false })
+  await addSubscription()
+  await poll()
+  await poll()
+  expect(api.writes).toEqual([['POST', '/api/subs', { url: 'https://example.org/sub' }]])
+})
