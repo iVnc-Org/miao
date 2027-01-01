@@ -9,6 +9,12 @@ const special = '方向/😀 node'
 const nodes = ['a', special, 'c']
 const header = { total: 3, now: 'a', saved: null }
 const encode = (lines) => new TextEncoder().encode(lines.map((line) => JSON.stringify(line) + '\n').join(''))
+// Promise.withResolvers needs Node 22; the release build uses Node 20.
+const deferred = () => {
+  let resolve
+  const promise = new Promise((done) => { resolve = done })
+  return { promise, resolve }
+}
 const poll = () => act(async () => { await vi.advanceTimersByTimeAsync(POLL_INTERVAL) })
 const click = (name) => fireEvent.click(screen.getByRole('button', { name }))
 const tile = (name) => screen.getByTitle(name).closest('.proxy-tile')
@@ -83,9 +89,9 @@ const testRequest = delayRequest(nodes)
 const fastestPut = ['PUT', '/api/clash/proxies/proxy', { name: special, if_unchanged: { now: 'a', saved: null } }]
 
 it('reads live proxies as soon as status is running without blocking the initial dashboard', async () => {
-  const status = Promise.withResolvers()
-  const subs = Promise.withResolvers()
-  const proxies = Promise.withResolvers()
+  const status = deferred()
+  const subs = deferred()
+  const proxies = deferred()
   await panel({ pending: {
     '/api/status': status.promise,
     '/api/subs': subs.promise,
@@ -209,7 +215,7 @@ it('drops the decision even when the user clicks the current node while it is be
 
 it('waits for the automatic PUT before sending a click and never publishes the superseded result', async () => {
   const api = await panel()
-  const pending = Promise.withResolvers()
+  const pending = deferred()
   api.switchResponse = pending.promise
   click('使用最快节点')
   await api.finish()
@@ -333,7 +339,7 @@ it.each(['mode', 'stop'])('clears waiting setup on a %s change before the list a
 
 it('lets a click cancel setup while the subscription views are refreshing', async () => {
   const api = await panel({ running: false, setup: { first_setup: true } })
-  const refresh = Promise.withResolvers()
+  const refresh = deferred()
   api.subsRefresh = refresh.promise
   await addSubscription()
   await act(async () => fireEvent.click(tile('c')))
