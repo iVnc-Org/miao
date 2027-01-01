@@ -706,7 +706,8 @@ const SORT_OPTIONS = [
 
 function processName(connection) {
   const path = connection.metadata?.processPath || ''
-  return connection.metadata?.process || path.replace(/^.*[/\\]/, '') || '-'
+  const name = connection.metadata?.process || path.replace(/^.*[/\\]/, '').replace(/ \([^()]*\)$/, '')
+  return name.replace(/ \(deleted\)$/, '') || '-'
 }
 
 function connectionTarget(connection) {
@@ -943,13 +944,13 @@ export function ConnectionsModal({
                   placeholder={t('connections.searchPh')}
                 />
               </label>
-              <select value={sourceFilter} onChange={(event) => setSourceFilter(event.target.value)}>
+              <select aria-label={t('connections.source')} value={sourceFilter} onChange={(event) => setSourceFilter(event.target.value)}>
                 <option value="">{t('connections.allSources')}</option>
                 {sourceOptions.map((source) => (
                   <option key={source} value={source}>{source}</option>
                 ))}
               </select>
-              <select value={sortKey} onChange={(event) => setSortKey(event.target.value)}>
+              <select aria-label={t('connections.sort')} value={sortKey} onChange={(event) => setSortKey(event.target.value)}>
                 {SORT_OPTIONS.map((option) => (
                   <option key={option.value} value={option.value}>{t(option.labelKey)}</option>
                 ))}

@@ -6,7 +6,9 @@ use axum::{
 };
 
 use crate::handlers::{
-    clash::{get_proxies, switch_proxy, test_proxy_delay, traffic_ws},
+    clash::{
+        close_connection, connections, get_proxies, switch_proxy, test_proxy_delay, traffic_ws,
+    },
     delays::test_delays,
     nodes::{add_node, delete_node, get_node_inventory, get_nodes, update_node},
     proxy::set_last_proxy,
@@ -64,6 +66,7 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/auto-switch", put(set_auto_switch))
         .route("/api/tun-process", get(get_tun_process))
         .route("/api/tun-process", post(set_tun_process))
+        .route("/api/programs", get(crate::handlers::programs::get))
         .route("/api/share", get(get_share))
         .route("/api/share", post(set_share))
         .route("/api/share/endpoints", get(get_share_endpoints))
@@ -95,6 +98,11 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/clash/proxies/{group}", put(switch_proxy))
         .route("/api/clash/proxies/{name}/delay", get(test_proxy_delay))
         .route("/api/clash/traffic", get(traffic_ws))
+        .route(
+            "/api/clash/connections",
+            get(connections).delete(connections),
+        )
+        .route("/api/clash/connections/{id}", delete(close_connection))
         .route("/api/last-proxy", post(set_last_proxy))
         .layer(axum::middleware::from_fn_with_state(
             app_state.clone(),

@@ -63,9 +63,11 @@ sudo ./miao --socks-listen 0.0.0.0 --socks-port 1080
 进程代理基于 sing-box TUN route rule，支持两种名单类型：
 
 - 黑名单：名单内进程直连，其余进程使用当前代理节点。
-- 白名单：仅名单内进程使用当前代理节点，其余进程直连。
+- 白名单：仅名单内进程使用当前代理节点，其余进程直连。局域网地址始终直连。
 
-进程清单填写真实可执行文件名，不是完整命令行参数。例如 `curl`、`git`、`git-remote-https`、`ssh`。`git clone https://...` 实际联网进程可能是 `git-remote-https`；`git clone git@...` 实际联网进程可能是 `ssh`。
+名单按 `/proc/<pid>/exe` 指向的真实可执行文件名精确匹配，区分大小写。符号链接要看最终文件名，例如 `python3` 可能指向 `python3.12`。脚本要看解释器或它启动的程序，例如 `google-chrome` 启动的是 `chrome`。先让程序联网，再从“最近联网的程序”加入名单并保存。若运行中的文件已被更新替换（路径末尾有 ` (deleted)`），请重新打开程序。
+
+Git 通过 HTTPS 克隆时，联网的通常是 `git-remote-http`（`git-remote-https` 指向它）。若本机的 `git-remote-https` 是独立文件，请按面板提示选用。通过 SSH 克隆时选 `ssh`。
 
 也可以手动写入配置：
 
@@ -76,14 +78,15 @@ tun_process:
   match:
     names:
       - curl
-      - git
-      - git-remote-https
+      - git-remote-http
       - ssh
   dns_follow_process: true
   bypass_action: bypass
 ```
 
-进程匹配主要适用于本机进程。部分系统的 DNS 可能由 `systemd-resolved`、`dnsmasq` 或浏览器网络服务代发，这种情况下 DNS 是否能完全跟随原始进程取决于系统行为。
+“走代理”和“直连”统计本次核心启动后，进程模式下核心报告的对应出口连接次数，跳过 DNS、私网、回环和链路本地地址。若核心已看到程序联网但尚未报告出口，已保存的黑名单中使用默认 `bypass` 放行的程序会显示“直连（系统直接放行，不计次数）”，其他程序显示“已看到联网，出口还没有记录”。记录只保存在内存中，核心重启后次数清零。点击状态卡的流量可打开“连接统计”，查看当前连接的目标、进程和出口。
+
+只识别本机进程，无法识别容器和局域网设备上的程序。部分系统的 DNS 可能由 `systemd-resolved`、`dnsmasq` 或浏览器网络服务代发，这种情况下 DNS 是否能完全跟随原始进程取决于系统行为。
 
 ## 代理池
 

@@ -1523,7 +1523,7 @@ async fn restart_generated_runtime(
 
     stop_sing_internal(state).await?;
 
-    start_sing_internal(state)
+    super::singbox::start_sing_with_mode(state, config.mode)
         .await
         .map_err(|e| AppError::context("Failed to restart sing-box", e))?;
     info!("sing-box restarted successfully");

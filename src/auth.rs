@@ -1004,6 +1004,10 @@ mod tests {
             ("GET", "/api/vps/deployments"),
             ("GET", "/api/clash/proxies"),
             ("GET", "/api/clash/traffic"),
+            ("GET", "/api/programs"),
+            ("GET", "/api/clash/connections"),
+            ("DELETE", "/api/clash/connections"),
+            ("DELETE", "/api/clash/connections/one"),
         ] {
             let mut request = req(method, path, None, None, serde_json::json!({}));
             request
@@ -1031,6 +1035,24 @@ mod tests {
         assert!(status["data"].get("revision").is_none());
         set_password(&state.config_path, "first-password", None).unwrap();
         let (cookie, csrf) = sign_in(&app, "first-password").await;
+        for path in ["/api/clash/connections", "/api/clash/connections/one"] {
+            let response = app
+                .clone()
+                .oneshot(req(
+                    "DELETE",
+                    path,
+                    Some(&cookie),
+                    None,
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                crate::test_support::response_json(response).await["message"],
+                "Invalid CSRF token"
+            );
+        }
         let response = app
             .clone()
             .oneshot(req(

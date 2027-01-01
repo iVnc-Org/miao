@@ -100,6 +100,27 @@ pub async fn get_proxies(State(state): State<Arc<AppState>>) -> Response<Body> {
     .await
 }
 
+pub async fn connections(State(state): State<Arc<AppState>>, method: Method) -> Response<Body> {
+    clash_request(
+        &state,
+        method,
+        &format!("{CONTROLLER_BASE}/connections"),
+        None,
+    )
+    .await
+}
+
+pub async fn close_connection(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response<Body> {
+    if matches!(id.as_str(), "." | "..") {
+        return clash_error(StatusCode::BAD_REQUEST, "Invalid connection id");
+    }
+    let url = format!("{CONTROLLER_BASE}/connections/{}", urlencoding::encode(&id));
+    clash_request(&state, Method::DELETE, &url, None).await
+}
+
 pub async fn switch_proxy(
     State(state): State<Arc<AppState>>,
     Path(group): Path<String>,
@@ -276,6 +297,56 @@ mod tests {
     use axum::{http::StatusCode, routing::get, Json, Router};
     use serde_json::Value;
     use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn connection_routes_forward_to_the_controller_without_caching() {
+        use crate::test_support::{app_state, authenticated_router, empty_request, response_json};
+        use axum::http::{Method, Uri};
+        use tower::ServiceExt;
+
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let controller = Router::new().fallback(move |method: Method, uri: Uri| async move {
+            tx.send((method.clone(), uri.to_string())).unwrap();
+            if method == Method::GET {
+                (StatusCode::OK, Json(json!({"connections":[{"id":"one"}]})))
+            } else {
+                (StatusCode::NO_CONTENT, Json(Value::Null))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, controller).await.unwrap() });
+        let mut state = app_state(Default::default());
+        std::sync::Arc::get_mut(&mut state).unwrap().http_client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(proxy).unwrap())
+            .build()
+            .unwrap();
+        let app = authenticated_router(state).await;
+        for (method, suffix) in [
+            (Method::GET, ""),
+            (Method::DELETE, "/a%2Fb%20%3F%23%25"),
+            (Method::DELETE, ""),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(empty_request(
+                    method.as_str(),
+                    &format!("/api/clash/connections{suffix}"),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let url = format!("{}/connections{suffix}", super::CONTROLLER_BASE);
+            assert_eq!(requests.try_recv().unwrap(), (method.clone(), url));
+            if method == Method::GET {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response_json(response).await["connections"][0]["id"], "one");
+            } else {
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            }
+        }
+        server.abort();
+    }
 
     async fn check_switch(body: Value, saved: Option<&str>, expected: StatusCode) {
         let state = crate::test_support::app_state(Default::default());

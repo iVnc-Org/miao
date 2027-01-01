@@ -2,6 +2,7 @@ pub mod autostart;
 pub mod clash;
 pub mod delays;
 pub mod nodes;
+pub mod programs;
 pub mod proxy;
 pub mod service;
 pub mod share;

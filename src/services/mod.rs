@@ -6,6 +6,7 @@ pub mod netfilter;
 pub mod node_parser;
 pub mod openwrt;
 pub mod openwrt_dns;
+pub mod programs;
 pub mod proxy;
 pub mod route_cleanup;
 mod route_netlink;

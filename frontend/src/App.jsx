@@ -63,8 +63,6 @@ import {
 } from './utils.js'
 import { useI18n } from './i18n.jsx'
 
-const CONNECTIONS_MODAL_MIN_WIDTH = 841
-
 function hasProcessMatch(config) {
   const match = config?.match || {}
   return ['names', 'paths', 'path_regex'].some((key) => Array.isArray(match[key]) && match[key].length > 0)
@@ -263,17 +261,6 @@ export default function App() {
       showToast(status.warning, 'error')
     }
   }, [status.warning, showToast])
-
-  useEffect(() => {
-    const mediaQuery = window.matchMedia(`(max-width: ${CONNECTIONS_MODAL_MIN_WIDTH - 1}px)`)
-    const handleChange = () => {
-      if (mediaQuery.matches) setShowConnectionsModal(false)
-    }
-
-    handleChange()
-    mediaQuery.addEventListener('change', handleChange)
-    return () => mediaQuery.removeEventListener('change', handleChange)
-  }, [])
 
   const refreshProxyViews = useCallback(async (started = false) => {
     const tasks = [fetchNodeInventory(), fetchPoolEndpoints(status.mode)]
@@ -717,16 +704,6 @@ export default function App() {
     testAllConnectivity(CONNECTIVITY_SITES)
   }, [testAllConnectivity])
 
-  const handleOpenConnections = useCallback(() => {
-    if (window.matchMedia(`(max-width: ${CONNECTIONS_MODAL_MIN_WIDTH - 1}px)`).matches) {
-      showToast(t('connections.mobileUnsupported'), 'info')
-      return
-    }
-
-    setShowConnectionsModal(true)
-    fetchConnections()
-  }, [fetchConnections, showToast, t])
-
   const handleUpgradeClick = useCallback(async () => {
     if (upgrading) { upgrade.show(); return }
     if (!status.running) {
@@ -833,7 +810,7 @@ export default function App() {
           onToggleService={handleToggleService} 
           onRetryNow={handleStartService}
           onSetMode={handleSetMode}
-          onOpenConnections={handleOpenConnections}
+          onOpenConnections={() => setShowConnectionsModal(true)}
           autostart={autostart}
           onToggleAutostart={toggleAutostart}
           showToast={showToast}
@@ -864,6 +841,17 @@ export default function App() {
           </div>
 
           <div className="right-column">
+            <ProcessProxyCard
+              proxyMode={displayedProxyMode}
+              modeSetup={modeSetup === 'process'}
+              corePid={status.running ? status.pid : null}
+              config={processProxy}
+              loading={loadingAction === 'processProxy'}
+              disabled={status.initializing || loadingAction === 'mode'}
+              onSave={handleSaveProcessProxy}
+              showToast={showToast}
+            />
+
             <NodesCard 
               nodes={nodes} 
               onDeleteNode={handleOpenDeleteNodeConfirm} 
@@ -883,15 +871,6 @@ export default function App() {
               subUpdate={status.sub_update}
               scheduleBusy={upgrading || vps.jobs.some((job) => job.active)}
               onScheduleChange={handleSubSchedule}
-            />
-
-            <ProcessProxyCard
-              proxyMode={displayedProxyMode}
-              config={processProxy}
-              loading={loadingAction === 'processProxy'}
-              disabled={status.initializing || loadingAction === 'mode'}
-              onSave={handleSaveProcessProxy}
-              showToast={showToast}
             />
 
             <PoolCard
