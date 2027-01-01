@@ -10,10 +10,10 @@
         try {
           var theme = localStorage.getItem('miao.theme')
           var locale = localStorage.getItem('miao.locale')
-          document.documentElement.setAttribute('data-theme', theme === 'light' ? 'light' : 'dark')
+          document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light')
           document.documentElement.lang = locale === 'en' ? 'en' : 'zh-CN'
         } catch (e) {
-          document.documentElement.setAttribute('data-theme', 'dark')
+          document.documentElement.setAttribute('data-theme', 'light')
         }
       })()
     </script>
