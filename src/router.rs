@@ -13,8 +13,8 @@ use crate::handlers::{
     nodes::{add_node, delete_node, get_node_inventory, get_nodes, update_node},
     proxy::set_last_proxy,
     service::{
-        get_status, restart_service, set_auto_switch, set_mode, start_service, stop_service,
-        test_connectivity,
+        clear_leftover_rules, get_status, restart_service, set_auto_switch, set_mode,
+        start_service, stop_service, test_connectivity,
     },
     share::{get_share, get_share_endpoints, set_share, test_share_endpoint},
     static_assets::{serve_favicon, serve_index},
@@ -64,6 +64,10 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/service/start", post(start_service))
         .route("/api/service/stop", post(stop_service))
         .route("/api/service/restart", post(restart_service))
+        .route(
+            "/api/service/leftover-rules/clear",
+            post(clear_leftover_rules),
+        )
         .route("/api/mode", post(set_mode))
         .route("/api/auto-switch", put(set_auto_switch))
         .route("/api/tun-process", get(get_tun_process))

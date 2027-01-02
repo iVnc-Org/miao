@@ -10,7 +10,7 @@ pub mod openwrt_dns;
 pub mod programs;
 pub mod proxy;
 pub mod route_cleanup;
-mod route_netlink;
+pub(crate) mod route_netlink;
 pub mod routing;
 pub mod runtime;
 pub mod share_ports;

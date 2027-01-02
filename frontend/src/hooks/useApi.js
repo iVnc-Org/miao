@@ -68,6 +68,7 @@ export function useApi(loadingState) {
       if (!response.ok || !payload.success) {
         const error = new Error(payload.message || 'Request failed')
         error.data = payload.data
+        error.status = response.status
         throw error
       }
       return payload

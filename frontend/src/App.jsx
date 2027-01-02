@@ -60,6 +60,8 @@ import {
   backendActionMessage,
   refreshToast,
   subFailureText,
+  hasNetworkConflictCode,
+  hasOwnedRuleConflictCode,
   isLeftoverCoreError,
   serviceStarting,
 } from './utils.js'
@@ -223,11 +225,13 @@ export default function App() {
       .finally(() => setFirstLoadDone(true))
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const hasLeftoverRules = Boolean(status.leftover_rules?.length)
   const needsOnboarding = firstLoadDone
     && !status.initializing
     && !status.running
     && !restarting
     && status.leftover_core_pid == null
+    && !hasLeftoverRules
     && subs.length === 0
     && nodes.length === 0
 
@@ -263,10 +267,11 @@ export default function App() {
 
   // Show warning toast when config has warning
   useEffect(() => {
+    if (hasLeftoverRules && hasOwnedRuleConflictCode(status.warning)) return
     if (status.warning && !isLeftoverCoreError(status.leftover_core_pid, status.warning)) {
       showToast(status.warning, 'error')
     }
-  }, [status.warning, status.leftover_core_pid, showToast])
+  }, [status.warning, status.leftover_core_pid, hasLeftoverRules, showToast])
 
   const refreshProxyViews = useCallback(async (started = false) => {
     const tasks = [fetchNodeInventory(), fetchPoolEndpoints(status.mode)]
@@ -277,22 +282,28 @@ export default function App() {
 
   const performServiceAction = useCallback(async (action) => {
     cancelChoice()
+    let nextStatus
     try {
       await apiCall(`service/${action}`, { method: 'POST' }, action)
       const messages = { start: 'toast.serviceStarted', stop: 'toast.serviceStopped', restart: 'toast.serviceRestarted' }
       showToast(t(messages[action]), 'success')
     } catch (error) {
+      if (hasNetworkConflictCode(error.message) || hasLeftoverRules) {
+        nextStatus = await fetchStatus()
+        if (nextStatus?.leftover_rules?.length && hasOwnedRuleConflictCode(error.message)) return
+      }
       if (error.message.includes('START_CANCELLED')) showToast(t('status.startCancelled'), 'info')
       else showToast(error.message, 'error')
       if (action !== 'restart') return
     }
-    const nextStatus = await fetchStatus()
+    nextStatus ??= await fetchStatus()
     const tasks = [fetchNodeInventory(), fetchPoolEndpoints(nextStatus?.mode || status.mode)]
     if (nextStatus?.running) tasks.push(fetchProxies(true))
     await Promise.all(tasks)
   }, [
     cancelChoice,
     status.mode,
+    hasLeftoverRules,
     apiCall,
     fetchStatus,
     fetchNodeInventory,
@@ -313,6 +324,38 @@ export default function App() {
     status,
     loadingAction,
     performServiceAction,
+  ])
+
+  const handleClearLeftoverRules = useCallback(async (rules, restart) => {
+    cancelChoice()
+    try {
+      await apiCall(
+        'service/leftover-rules/clear',
+        { method: 'POST', body: JSON.stringify({ rules }) },
+        'leftoverRules'
+      )
+      showToast(t('toast.leftoverRulesCleared'), 'success')
+    } catch (error) {
+      if (error.status === 409) {
+        await fetchStatus()
+        showToast(t('toast.leftoverRulesChanged'), 'error')
+      } else {
+        showToast(error.message, 'error')
+      }
+      return
+    }
+    if (restart) {
+      await performServiceAction('start')
+    } else {
+      await fetchStatus()
+    }
+  }, [
+    cancelChoice,
+    apiCall,
+    fetchStatus,
+    performServiceAction,
+    showToast,
+    t,
   ])
 
   const applyProxyMode = useCallback(async (nextMode) => {
@@ -811,6 +854,7 @@ export default function App() {
           onRestart={() => performServiceAction('restart')}
           onSetMode={handleSetMode}
           onOpenConnections={() => setShowConnectionsModal(true)}
+          onClearLeftoverRules={handleClearLeftoverRules}
           autostart={autostart}
           onToggleAutostart={toggleAutostart}
           showToast={showToast}

@@ -12,8 +12,8 @@ use tokio::time::Duration;
 use crate::error::AppError;
 use crate::handlers::restoring_proxy_suffix;
 use crate::models::{
-    ApiResponse, Config, ConnectivityResult, LastProxy, ModeRequest, ProxyMode, StatusData,
-    DEFAULT_SOCKS_LISTEN, DEFAULT_SOCKS_PORT,
+    ApiResponse, Config, ConnectivityResult, LastProxy, LeftoverRulesRequest, ModeRequest,
+    ProxyMode, StatusData, DEFAULT_SOCKS_LISTEN, DEFAULT_SOCKS_PORT,
 };
 use crate::responses::{status_error, success, success_no_data, HandlerResult};
 use crate::services::{
@@ -23,7 +23,8 @@ use crate::services::{
     },
     core_watch::{self, while_responsive},
     proxy::{restore_last_proxy, save_last_proxy},
-    route_cleanup::LeftoverCore,
+    route_cleanup::{self, LeftoverCore, RouteOwnership},
+    route_netlink::{LeftoverProof, LeftoverRemains},
     routing::{self, RuntimePhase},
     runtime,
     singbox::{
@@ -32,6 +33,38 @@ use crate::services::{
     },
 };
 use crate::state::AppState;
+
+async fn tun_core_running(state: &Arc<AppState>) -> bool {
+    let mut slot = state.sing_process.lock().await;
+    slot.as_mut().is_some_and(|process| {
+        process.routes.is_some() && !matches!(process.child.try_wait(), Ok(Some(_)))
+    })
+}
+
+/// Runs `scan` without the lifecycle lock: the supervisor, the exit watcher and the
+/// automatic restart skip their turn whenever it is taken.
+async fn leftovers_while_idle(
+    state: &Arc<AppState>,
+    scan: impl Future<Output = Option<Vec<String>>>,
+) -> Option<Vec<String>> {
+    let idle = async || {
+        // A separate statement, so that the guard is gone before the next await.
+        let free = state.sing_lifecycle.try_lock().is_ok();
+        let phase = state
+            .runtime_status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .phase;
+        free && !matches!(phase, RuntimePhase::Preparing | RuntimePhase::Starting)
+            && !tun_core_running(state).await
+    };
+    let epoch = state.runtime_epoch.load(Ordering::SeqCst);
+    if !idle().await {
+        return None;
+    }
+    let lines = scan.await?;
+    (idle().await && routing::is_current(state, epoch)).then_some(lines)
+}
 
 pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<ApiResponse<StatusData>> {
     status_in(state, &get_sing_box_home()).await
@@ -108,6 +141,27 @@ pub(crate) async fn status_in(state: Arc<AppState>, home: &Path) -> Json<ApiResp
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .status(Instant::now(), unrecorded, runtime.phase);
+    let leftover_rules = if initializing
+        || matches!(
+            runtime.phase,
+            RuntimePhase::Preparing | RuntimePhase::Starting
+        )
+        || recovery.state == crate::services::supervisor::RecoveryState::Starting
+        || matches!(core_restart, Some(core_watch::RestartStatus::Restarting))
+    {
+        None
+    } else {
+        leftovers_while_idle(&state, async {
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                route_cleanup::leftover_lines_without_record(home),
+            )
+            .await
+            .ok()
+            .flatten()
+        })
+        .await
+    };
     let mode = config.mode;
     let auto_switch = config.auto_switch;
     let node_health = if running
@@ -141,6 +195,7 @@ pub(crate) async fn status_in(state: Arc<AppState>, home: &Path) -> Json<ApiResp
             core_unresponsive_secs,
             core_restart,
             leftover_core_pid,
+            leftover_rules,
             uptime_secs,
             warning,
             config_source,
@@ -608,6 +663,43 @@ async fn finish_start(
     }
 }
 
+fn leftover_rules_conflict() -> ServiceError {
+    status_error(
+        StatusCode::CONFLICT,
+        "LEFTOVER_RULES_CHANGED: the leftover network rules changed; reload the status and try again",
+    )
+}
+
+fn confirmed_leftovers(
+    proof: LeftoverProof,
+    rules: &[String],
+) -> Result<LeftoverRemains, ServiceError> {
+    match proof {
+        LeftoverProof::Owned(remains) if !rules.is_empty() && remains.lines == rules => Ok(remains),
+        _ => Err(leftover_rules_conflict()),
+    }
+}
+
+pub async fn clear_leftover_rules(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<LeftoverRulesRequest>,
+) -> HandlerResult {
+    let _lifecycle = state.sing_lifecycle.lock().await;
+    if tun_core_running(&state).await
+        || RouteOwnership::has_usable_record(&get_sing_box_home()).await
+    {
+        return Err(leftover_rules_conflict());
+    }
+    let proof = route_cleanup::scan_leftovers(9000, 32768, "2022", "sing-tun")
+        .await
+        .map_err(|error| status_error(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let remains = confirmed_leftovers(proof, &request.rules)?;
+    route_cleanup::delete_leftovers(remains, "sing-tun")
+        .await
+        .map_err(|error| status_error(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    Ok(success_no_data("Leftover network rules removed"))
+}
+
 async fn stop_after_recording_user_intent(
     state: &Arc<AppState>,
     stop: impl Future<Output = crate::error::AppResult<()>>,
@@ -812,6 +904,93 @@ mod tests {
     use crate::test_support::{app_state, fake_core};
     use axum::http::StatusCode;
     use std::sync::{atomic::Ordering, Arc};
+
+    #[test]
+    fn clearing_requires_the_exact_list_or_returns_conflict() {
+        use super::{confirmed_leftovers, LeftoverProof, LeftoverRemains};
+
+        let lines = vec![
+            "9002: from all nop".to_string(),
+            "nftables: inet sing-box".into(),
+        ];
+        let proof = LeftoverProof::Owned(LeftoverRemains {
+            rules: Default::default(),
+            redirect_routes: Default::default(),
+            nft_handle: Some(1),
+            lines: lines.clone(),
+        });
+        assert!(confirmed_leftovers(proof.clone(), &lines).is_ok());
+        for changed in [
+            vec![],
+            lines[..1].to_vec(),
+            vec![lines[1].clone(), lines[0].clone()],
+            vec![lines[0].clone(), lines[0].clone()],
+        ] {
+            assert_eq!(
+                confirmed_leftovers(proof.clone(), &changed).unwrap_err().0,
+                StatusCode::CONFLICT
+            );
+        }
+        for absent in [LeftoverProof::Clean, LeftoverProof::Foreign] {
+            assert_eq!(
+                confirmed_leftovers(absent, &lines).unwrap_err().0,
+                StatusCode::CONFLICT
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn leftover_scan_leaves_the_lifecycle_free_and_is_dropped_when_something_begins() {
+        use super::leftovers_while_idle;
+
+        let state = app_state(Config::default());
+        let lines = vec!["9002: from all nop".to_string()];
+        let found = leftovers_while_idle(&state, async {
+            assert!(state.sing_lifecycle.try_lock().is_ok());
+            Some(lines.clone())
+        })
+        .await;
+        assert_eq!(found, Some(lines.clone()));
+        assert_eq!(leftovers_while_idle(&state, async { None }).await, None);
+
+        let superseded = leftovers_while_idle(&state, async {
+            routing::supersede(&state);
+            Some(lines.clone())
+        });
+        assert_eq!(superseded.await, None);
+
+        let mut guard = None;
+        let locked = leftovers_while_idle(&state, async {
+            guard = Some(state.sing_lifecycle.try_lock().unwrap());
+            Some(lines.clone())
+        });
+        assert_eq!(locked.await, None);
+        let skipped = async || {
+            leftovers_while_idle(&state, async { panic!("must not scan while busy") }).await
+        };
+        assert_eq!(skipped().await, None);
+        drop(guard);
+
+        let preparing = leftovers_while_idle(&state, async {
+            routing::status(&state, RuntimePhase::Preparing, None, None);
+            Some(lines.clone())
+        });
+        assert_eq!(preparing.await, None);
+        assert_eq!(skipped().await, None);
+
+        // A running pool core does not hide the lines, one with a TUN does.
+        fake_core(&state).await;
+        let with_pool = leftovers_while_idle(&state, async { Some(lines.clone()) });
+        assert_eq!(with_pool.await, Some(lines.clone()));
+        let with_tun = leftovers_while_idle(&state, async {
+            let mut slot = state.sing_process.lock().await;
+            slot.as_mut().unwrap().routes =
+                Some(Arc::new(crate::services::route_cleanup::tests::owner()));
+            Some(lines.clone())
+        });
+        assert_eq!(with_tun.await, None);
+        assert_eq!(skipped().await, None);
+    }
 
     async fn restart_state() -> Arc<AppState> {
         let state = app_state(Config {

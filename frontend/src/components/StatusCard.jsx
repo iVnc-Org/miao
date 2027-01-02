@@ -9,7 +9,7 @@ import {
   Share2,
 } from 'lucide-react'
 import { Button, SectionCard } from './ui.jsx'
-import { classNames, formatUptime, formatSpeed, isLeftoverCoreError, serviceStarting, serviceState } from '../utils.js'
+import { classNames, formatUptime, formatSpeed, hasNetworkConflictCode, hasOwnedRuleConflictCode, isLeftoverCoreError, serviceStarting, serviceState } from '../utils.js'
 import { useI18n } from '../i18n.jsx'
 
 function autostartReasonText(reason, t, file, fallback) {
@@ -120,6 +120,7 @@ export function StatusCard({
   onRestart,
   onSetMode,
   onOpenConnections,
+  onClearLeftoverRules,
   autostart = null,
   onToggleAutostart,
   showToast
@@ -129,6 +130,13 @@ export function StatusCard({
   const restartInFlight = useRef(false)
   const state = serviceState(status, loadingAction)
   const leftover = status.leftover_core_pid != null
+  const starting = serviceStarting(status, loadingAction)
+  const clearing = loadingAction === 'leftoverRules'
+  const leftoverRules = !starting && !status.initializing && loadingAction !== 'stop'
+    && Array.isArray(status.leftover_rules) && status.leftover_rules.length > 0
+    ? status.leftover_rules
+    : null
+  const leftoverRestart = !status.running && status.runtime?.phase === 'failed'
   const automatic = status.core_restart
   const restarting = automatic?.state === 'restarting'
   const unresponsive = restarting || status.core_unresponsive_secs != null
@@ -167,8 +175,7 @@ export function StatusCard({
     })
   const currentMode = status.mode || 'global'
   const modeSwitching = loadingAction === 'mode'
-  const starting = serviceStarting(status, loadingAction)
-  const modeControlDisabled = modeSwitching || status.initializing || starting
+  const modeControlDisabled = modeSwitching || status.initializing || starting || clearing
   const modes = [
     { value: 'global', label: t('mode.global'), icon: Globe2 },
     { value: 'process', label: t('mode.process'), icon: ListFilter },
@@ -222,11 +229,13 @@ export function StatusCard({
       ].filter(Boolean).join(' ')
       : ''
   const recoveryAction = recoveryGaveUp ? t('recovery.startAfterFix') : ''
-  const runtimeError = isLeftoverCoreError(status.leftover_core_pid, status.runtime?.error)
+  const rawRuntimeError = isLeftoverCoreError(status.leftover_core_pid, status.runtime?.error)
     ? null : status.runtime?.error
-  const recoveryReasonShown = Boolean((recoveryWaiting || recoveryGaveUp) && recovery?.last_error)
+  const runtimeError = leftoverRules && hasOwnedRuleConflictCode(rawRuntimeError) ? null : rawRuntimeError
+  const recoveryError = leftoverRules ? null : recovery?.last_error
+  const recoveryReasonShown = Boolean((recoveryWaiting || recoveryGaveUp) && recoveryError)
   const duplicateReason = recoveryReasonShown && runtimeError && (
-    runtimeError.includes(recovery.last_error) || recovery.last_error.includes(runtimeError)
+    runtimeError.includes(recoveryError) || recoveryError.includes(runtimeError)
   )
   const showRecoveredNote = status.running
     && !unresponsive
@@ -242,7 +251,7 @@ export function StatusCard({
         <div className={classNames('status-pill-icon', state)}><span className="status-pill-dot" /></div>
         <div className="status-copy">
           <div className="status-title">{title}</div>
-          {!leftover && !restarting && <div className="status-subtitle">{subtitle}</div>}
+          {!leftover && !leftoverRules && !restarting && <div className="status-subtitle">{subtitle}</div>}
           {status.mode !== 'pool' && !interrupted && !restartAction && (
             <>
               <div className="routing-note" role="status">
@@ -274,12 +283,34 @@ export function StatusCard({
               )}
             </div>
           )}
-          {!restartAction && recoveryAlert && (
+          {leftoverRules && (
+            <div className="routing-error recovery-alert restart-alert leftover-rules-alert" role="alert">
+              <span>{t('leftoverRules.explanation')}</span>
+              <details className="leftover-rules-list">
+                <summary>{t('leftoverRules.list')}</summary>
+                <ul>
+                  {leftoverRules.map((rule) => <li key={rule}>{rule}</li>)}
+                </ul>
+              </details>
+              <Button
+                tone="primary"
+                disabled={Boolean(loadingAction) || !onClearLeftoverRules}
+                loading={clearing}
+                onClick={() => onClearLeftoverRules?.(leftoverRules, leftoverRestart)}
+              >
+                {t(leftoverRestart ? 'leftoverRules.clearAndRestart' : 'leftoverRules.clear')}
+              </Button>
+            </div>
+          )}
+          {!restartAction && !leftoverRules && recoveryAlert && (
             <div className="routing-error recovery-alert" role="alert">
               <span>{recoveryAlert}</span>
-              {recovery?.last_error && (
+              {recoveryError && hasNetworkConflictCode(recoveryError) && (
+                <span>{t('leftoverRules.conflict')}</span>
+              )}
+              {recoveryError && (
                 <div className="recovery-reason">
-                  {t('recovery.reason', { reason: recovery.last_error })}
+                  {t('recovery.reason', { reason: recoveryError })}
                 </div>
               )}
               {recoveryAction && <span>{recoveryAction}</span>}
@@ -295,7 +326,16 @@ export function StatusCard({
               )}
             </div>
           )}
-          {runtimeError && !duplicateReason && <div className="routing-error" role="alert">{runtimeError}</div>}
+          {runtimeError && !duplicateReason && (
+            <div className="routing-error" role="alert">
+              {hasNetworkConflictCode(runtimeError) ? (
+                <>
+                  <span>{t('leftoverRules.conflict')}</span>
+                  <span className="network-conflict-original">{runtimeError}</span>
+                </>
+              ) : runtimeError}
+            </div>
+          )}
           {showRecoveredNote && (
             <div className="routing-note" role="status">
               {t('recovery.recovered', {
@@ -353,7 +393,7 @@ export function StatusCard({
         tone={status.running || starting || recoveryWaiting ? 'danger' : 'success'}
         icon={<Power size={14} />}
         loading={loadingAction === 'stop' || (status.initializing && !starting)}
-        disabled={loadingAction === 'stop' || (status.initializing && !starting)}
+        disabled={clearing || loadingAction === 'stop' || (status.initializing && !starting)}
         onClick={onToggleService}
       >
         {starting ? t('status.cancelStart') : status.running || recoveryWaiting ? t('status.stop') : t('status.start')}

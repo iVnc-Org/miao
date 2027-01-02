@@ -450,3 +450,109 @@ it('provides both restart actions in English', () => {
   expect(screen.getByRole('alert')).toHaveTextContent('The previous sing-box did not close properly')
   expect(screen.getByRole('button', { name: 'End and restart' })).toBeEnabled()
 })
+
+const leftoverLines = [
+  '9000: from all to 172.18.0.0/30 lookup 2022',
+  'IPv6 9000: from all unreachable',
+  'nftables: inet sing-box',
+]
+
+it.each(['waiting', 'gave_up'])('hides %s recovery advice only while cleanup is offered', (state) => {
+  const error = 'ROUTING_IN_USE: busy'
+  const card = (rules) => <StatusCard {...props} onClearLeftoverRules={vi.fn()} status={{
+    ...props.status,
+    leftover_rules: rules,
+    runtime: { phase: 'failed', error },
+    recovery: { state, attempt: 2, max_attempts: 10, next_attempt_secs: 3, last_error: error },
+  }} />
+  const { rerender } = render(card(leftoverLines))
+  expect(screen.getByRole('alert')).toHaveTextContent('清理并重新启动')
+  expect(screen.queryByText(/自动重启|核心启动失败|直接连接网络|立即重试|处理后请点/)).not.toBeInTheDocument()
+
+  rerender(card())
+  expect(screen.getByRole('alert')).toHaveTextContent('当前流量不经过代理，直接连接网络。')
+  if (state === 'waiting') {
+    expect(screen.getByText('3 秒后自动重启（第 2/10 次）')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '立即重试' })).toBeEnabled()
+  } else {
+    expect(screen.getByText('处理后请点“启动服务”。')).toBeInTheDocument()
+  }
+})
+
+it('offers clear-and-restart after a failed start, hides the raw ownership error and keeps the list collapsed', () => {
+  const onClearLeftoverRules = vi.fn()
+  render(<StatusCard {...props} onClearLeftoverRules={onClearLeftoverRules} status={{
+    ...props.status,
+    leftover_rules: leftoverLines,
+    runtime: { phase: 'failed', error: 'Failed to start: ROUTING_IN_USE: policy priorities/table already exist' },
+  }} />)
+  expect(screen.getByText('上次的 sing-box 被强制结束，留下的网络规则还在，整台机器可能无法上网。清理后通常会恢复。')).toBeInTheDocument()
+  const details = screen.getByText('将删除的规则').closest('details')
+  expect(details).not.toHaveAttribute('open')
+  for (const line of leftoverLines) expect(screen.getByText(line)).toBeInTheDocument()
+  expect(screen.queryByText(/ROUTING_IN_USE/)).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: '清理并重新启动' }))
+  expect(onClearLeftoverRules).toHaveBeenCalledWith(leftoverLines, true)
+})
+
+it.each([
+  ['stopped', { running: false, runtime: { phase: 'stopped' } }],
+  ['pool mode', { running: true, mode: 'pool', runtime: { phase: 'ready' } }],
+])('offers clear-only when %s with leftover rules', (_, status) => {
+  const onClearLeftoverRules = vi.fn()
+  render(<StatusCard {...props} onClearLeftoverRules={onClearLeftoverRules} status={{
+    ...props.status,
+    ...status,
+    leftover_rules: leftoverLines,
+  }} />)
+  fireEvent.click(screen.getByRole('button', { name: '清理残留规则' }))
+  expect(onClearLeftoverRules).toHaveBeenCalledWith(leftoverLines, false)
+})
+
+it('does not show a leftover-rule offer while starting', () => {
+  render(<StatusCard {...props} onClearLeftoverRules={vi.fn()} status={{
+    ...props.status,
+    leftover_rules: leftoverLines,
+    runtime: { phase: 'starting' },
+  }} />)
+  expect(screen.queryByText('将删除的规则')).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /清理/ })).not.toBeInTheDocument()
+})
+
+it.each(['ROUTING_IN_USE', 'NFT_TABLE_IN_USE', 'TUN_IN_USE', 'NETWORK_RESOURCES_IN_USE'])('explains %s plainly and keeps the original text', (code) => {
+  const error = `Failed to start: ${code}: kernel detail`
+  render(<StatusCard {...props} status={{
+    ...props.status,
+    runtime: { phase: 'failed', error },
+  }} />)
+  const alert = screen.getByRole('alert')
+  expect(alert).toHaveTextContent('另一个代理程序正在使用相同的网络规则或接口。先停止它，再重新启动。')
+  expect(alert).toHaveTextContent(error)
+})
+
+it('renders the leftover-rule offer in English', () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, 'en')
+  render(<PrefsProvider><StatusCard {...props} onClearLeftoverRules={vi.fn()} status={{
+    ...props.status,
+    leftover_rules: leftoverLines,
+    runtime: { phase: 'failed', error: 'ROUTING_IN_USE: busy' },
+  }} /></PrefsProvider>)
+  expect(screen.getByText(/sing-box was forced to stop/)).toBeInTheDocument()
+  expect(screen.getByText('Rules to remove')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Clear and restart' })).toBeEnabled()
+  expect(screen.queryByText(/ROUTING_IN_USE/)).not.toBeInTheDocument()
+  window.localStorage.removeItem(LOCALE_STORAGE_KEY)
+})
+
+it('explains a network conflict reported by automatic recovery and keeps the original text', () => {
+  const error = 'Failed to start: ROUTING_IN_USE: kernel detail'
+  render(<StatusCard {...props} status={{
+    ...props.status,
+    running: false,
+    runtime: { phase: 'failed', error },
+    recovery: { state: 'waiting', next_attempt_secs: 60, attempt: 1, max_attempts: 3, last_error: error },
+  }} />)
+  const alert = screen.getByRole('alert')
+  expect(alert).toHaveTextContent('另一个代理程序正在使用相同的网络规则或接口。先停止它，再重新启动。')
+  expect(alert).toHaveTextContent(error)
+})

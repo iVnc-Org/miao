@@ -430,6 +430,42 @@ html[data-embed-mode='true'] .workspace {
     cursor: default;
 }
 .routing-diagnostics summary { cursor: pointer; }
+.leftover-rules-alert {
+    align-items: flex-start;
+}
+.leftover-rules-list {
+    flex: 0 0 100%;
+    color: var(--text-muted);
+    font-size: 12px;
+}
+.leftover-rules-list summary {
+    min-height: 24px;
+    align-content: center;
+    cursor: pointer;
+}
+@media (max-width: 840px), (pointer: coarse) {
+    .leftover-rules-list summary {
+        min-height: 40px;
+    }
+}
+.leftover-rules-list ul {
+    margin: 6px 0 0;
+    padding-left: 20px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+}
+@media (max-width: 360px) {
+    .status-card-body:has(.leftover-rules-alert) .route-mode-option {
+        flex-direction: column;
+        padding-inline: 2px;
+        white-space: normal;
+    }
+}
+.network-conflict-original {
+    display: block;
+    margin-top: 3px;
+    overflow-wrap: anywhere;
+}
 .status-card-spacer {
     flex: 1;
 }

@@ -20,6 +20,17 @@ export function isLeftoverCoreError(leftoverCorePid, message) {
     && ['NETWORK_RESOURCES_IN_USE', 'DNS_PORT_CONFLICT'].some((code) => message.includes(code))
 }
 
+export function hasNetworkConflictCode(message) {
+  return typeof message === 'string'
+    && ['ROUTING_IN_USE', 'NFT_TABLE_IN_USE', 'TUN_IN_USE', 'NETWORK_RESOURCES_IN_USE']
+      .some((code) => message.includes(code))
+}
+
+export function hasOwnedRuleConflictCode(message) {
+  return typeof message === 'string'
+    && ['ROUTING_IN_USE', 'NFT_TABLE_IN_USE'].some((code) => message.includes(code))
+}
+
 export function serviceStarting(status, loadingAction) {
   return loadingAction === 'start' || loadingAction === 'restart'
     || status.core_restart?.state === 'restarting'
