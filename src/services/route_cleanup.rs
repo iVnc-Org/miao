@@ -12,12 +12,13 @@ use std::{
     io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::MetadataExt,
+        unix::fs::{MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
@@ -37,15 +38,141 @@ struct Journal {
     rules: BTreeSet<Vec<String>>,
     #[serde(default)]
     native_rules: Option<BTreeSet<Vec<u8>>>,
+    #[serde(default)]
+    native_rules_v6: Option<BTreeSet<Vec<u8>>>,
+    #[serde(default)]
+    incomplete: bool,
     nft_handle: Option<u64>,
     first_priority: u64,
     fallback_priority: u64,
     table: String,
 }
 
-fn journal_path() -> PathBuf {
-    super::singbox::get_sing_box_home().join("network-ownership.json")
+const JOURNAL_NAME: &str = "network-ownership.json";
+
+fn journal_paths(home: &Path) -> Vec<PathBuf> {
+    journal_paths_for(
+        crate::embedding::enabled(),
+        crate::paths::data_file(JOURNAL_NAME),
+        home.join(JOURNAL_NAME),
+    )
 }
+
+fn journal_paths_for(embedded: bool, data: PathBuf, runtime: PathBuf) -> Vec<PathBuf> {
+    // A standalone Miao with the same HOME keeps its own record in the data directory.
+    if embedded || data == runtime {
+        vec![runtime]
+    } else {
+        vec![data, runtime]
+    }
+}
+
+async fn write_journal_file(path: &Path, content: &str) -> AppResult<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let temporary = path.with_extension("tmp");
+    let result = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)
+            .await?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await?;
+        file.write_all(content.as_bytes()).await?;
+        // Finish Tokio's pending write before rename. The record expires on reboot.
+        file.flush().await?;
+        tokio::fs::rename(&temporary, path).await?;
+        Ok::<_, io::Error>(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+    }
+    result.map_err(AppError::from)
+}
+
+async fn write_journal_content(
+    embedded: bool,
+    primary: &Path,
+    runtime: &Path,
+    content: &str,
+) -> AppResult<()> {
+    if embedded {
+        return write_journal_file(runtime, content).await;
+    }
+    match write_journal_file(primary, content).await {
+        Ok(()) => Ok(()),
+        Err(primary_error) => write_journal_file(runtime, content)
+            .await
+            .map_err(|runtime_error| {
+                AppError::message(format!(
+                    "Failed to write network ownership: {primary_error}; runtime fallback failed: {runtime_error}"
+                ))
+            }),
+    }
+}
+
+async fn write_journal(journal: &Journal) -> AppResult<()> {
+    let content = serde_json::to_string(journal)?;
+    write_journal_content(
+        crate::embedding::enabled(),
+        &crate::paths::data_file(JOURNAL_NAME),
+        &super::singbox::get_sing_box_home().join(JOURNAL_NAME),
+        &content,
+    )
+    .await
+}
+
+async fn remove_journal(path: &Path) {
+    if let Err(error) = tokio::fs::remove_file(path).await {
+        if error.kind() != io::ErrorKind::NotFound {
+            tracing::warn!(?path, %error, "Failed to remove network ownership record");
+        }
+    }
+}
+
+async fn read_journal(path: &Path, recover: bool) -> AppResult<Option<Journal>> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(journal) => Ok(Some(journal)),
+        Err(error) => {
+            if recover {
+                tracing::warn!(?path, %error, "Ignoring invalid network ownership record");
+                remove_journal(path).await;
+            }
+            Ok(None)
+        }
+    }
+}
+
+async fn remove_matching_journal(path: &Path, pid: u32, start_ticks: u64) {
+    match read_journal(path, false).await {
+        Ok(Some(journal)) if journal.pid == pid && journal.start_ticks == start_ticks => {
+            remove_journal(path).await;
+        }
+        Err(error) => {
+            tracing::warn!(?path, %error, "Failed to check finished network ownership record")
+        }
+        _ => {}
+    }
+}
+
 fn context() -> AppResult<(String, u64)> {
     Ok((
         std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
@@ -98,6 +225,21 @@ impl Identity {
     }
 }
 
+fn foreign_namespace_abandoned(core: Identity, manager: Option<Identity>) -> bool {
+    core.dead_or_self() && manager.is_none_or(Identity::dead_or_self)
+}
+
+impl Journal {
+    fn obsolete(&self, boot: &str, namespace: u64) -> bool {
+        let core = Identity {
+            pid: self.pid,
+            start_ticks: self.start_ticks,
+        };
+        self.boot != boot
+            || (self.namespace != namespace && foreign_namespace_abandoned(core, self.manager))
+    }
+}
+
 pub struct LeftoverCore {
     core: Identity,
     manager: Identity,
@@ -111,45 +253,51 @@ impl LeftoverCore {
     }
 
     pub fn find(home: &Path, child: Option<u32>) -> Option<Self> {
-        let bytes = std::fs::read(home.join("network-ownership.json")).ok()?;
-        let record: Journal = serde_json::from_slice(&bytes).ok()?;
-        let manager = record.manager?;
-        let pid = record.pid;
-        if child == Some(pid)
-            || pid == std::process::id()
-            || pid == manager.pid
-            || !(1..=i32::MAX as u32).contains(&manager.pid)
-            || manager.start_ticks == 0
-        {
-            return None;
-        }
-        let (boot, namespace) = context().ok()?;
-        if record.boot != boot || record.namespace != namespace || !manager.dead_or_self() {
-            return None;
-        }
-        // Pin the process before checking its identity so PID reuse cannot redirect a signal.
-        let handle = pidfd(pid).ok()?;
-        if std::fs::metadata(format!("/proc/{pid}/ns/net")).ok()?.ino() != namespace {
-            return None;
-        }
-        let link = format!("/proc/{pid}/exe");
-        let exe = std::fs::read_link(&link).ok()?;
-        let directory = home.canonicalize().ok()?;
-        let deleted = exe == directory.join("sing-box (deleted)")
-            && std::fs::metadata(link).ok()?.nlink() == 0;
-        if (exe != directory.join("sing-box") && !deleted)
-            || start_ticks(pid) != Some(record.start_ticks)
-        {
-            return None;
-        }
-        Some(Self {
-            core: Identity {
-                pid,
-                start_ticks: record.start_ticks,
-            },
-            manager,
-            home: home.to_owned(),
-            handle,
+        Self::find_in(home, child, journal_paths(home))
+    }
+
+    fn find_in(home: &Path, child: Option<u32>, paths: Vec<PathBuf>) -> Option<Self> {
+        paths.into_iter().find_map(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            let record: Journal = serde_json::from_slice(&bytes).ok()?;
+            let manager = record.manager?;
+            let pid = record.pid;
+            if child == Some(pid)
+                || pid == std::process::id()
+                || pid == manager.pid
+                || !(1..=i32::MAX as u32).contains(&manager.pid)
+                || manager.start_ticks == 0
+            {
+                return None;
+            }
+            let (boot, namespace) = context().ok()?;
+            if record.boot != boot || record.namespace != namespace || !manager.dead_or_self() {
+                return None;
+            }
+            // Pin the process before checking its identity so PID reuse cannot redirect a signal.
+            let handle = pidfd(pid).ok()?;
+            if std::fs::metadata(format!("/proc/{pid}/ns/net")).ok()?.ino() != namespace {
+                return None;
+            }
+            let link = format!("/proc/{pid}/exe");
+            let exe = std::fs::read_link(&link).ok()?;
+            let directory = home.canonicalize().ok()?;
+            let deleted = exe == directory.join("sing-box (deleted)")
+                && std::fs::metadata(link).ok()?.nlink() == 0;
+            if (exe != directory.join("sing-box") && !deleted)
+                || start_ticks(pid) != Some(record.start_ticks)
+            {
+                return None;
+            }
+            Some(Self {
+                core: Identity {
+                    pid,
+                    start_ticks: record.start_ticks,
+                },
+                manager,
+                home: home.to_owned(),
+                handle,
+            })
         })
     }
 
@@ -197,12 +345,74 @@ async fn nft_handle() -> AppResult<Option<u64>> {
         .map_err(|e| AppError::context("NFT_OWNERSHIP_CHECK_FAILED", e))
 }
 
+pub(crate) async fn leftover_lines_without_record(home: &Path) -> Option<Vec<String>> {
+    if RouteOwnership::has_usable_record(home).await {
+        return None;
+    }
+    match scan_leftovers(9000, 32768, "2022", "sing-tun").await {
+        Ok(super::route_netlink::LeftoverProof::Owned(remains)) => Some(remains.lines),
+        _ => None,
+    }
+}
+
+pub(crate) async fn scan_leftovers(
+    first_priority: u64,
+    fallback_priority: u64,
+    table: &str,
+    tun: &str,
+) -> AppResult<super::route_netlink::LeftoverProof> {
+    let first = u32::try_from(first_priority)
+        .map_err(|_| AppError::message("ROUTING_INSPECTION_FAILED: invalid first rule priority"))?;
+    let fallback = u32::try_from(fallback_priority).map_err(|_| {
+        AppError::message("ROUTING_INSPECTION_FAILED: invalid fallback rule priority")
+    })?;
+    let table_number = table
+        .parse::<u32>()
+        .map_err(|_| AppError::message("ROUTING_INSPECTION_FAILED: invalid routing table"))?;
+    let tun = tun.to_string();
+    tokio::task::spawn_blocking(move || {
+        let facts = super::route_netlink::collect_facts(&tun)?;
+        Ok(super::route_netlink::prove_leftovers(
+            &facts,
+            first,
+            fallback,
+            table_number,
+            &tun,
+        ))
+    })
+    .await
+    .map_err(|error| AppError::message(format!("ROUTING_INSPECTION_FAILED: {error}")))?
+    .map_err(|error: io::Error| AppError::context("ROUTING_INSPECTION_FAILED", error))
+}
+
+pub(crate) async fn delete_leftovers(
+    remains: super::route_netlink::LeftoverRemains,
+    tun: &str,
+) -> AppResult<()> {
+    let tun = tun.to_owned();
+    let gone = tokio::task::spawn_blocking(move || {
+        remains.delete()?;
+        Ok::<_, io::Error>(remains.gone(&super::route_netlink::collect_facts(&tun)?))
+    })
+    .await
+    .map_err(|error| AppError::message(format!("ROUTE_CLEANUP_FAILED: {error}")))?
+    .map_err(|error| AppError::context("ROUTE_CLEANUP_FAILED", error))?;
+    if !gone {
+        return Err(AppError::message(
+            "LEFTOVER_RULES_STILL_PRESENT: not all leftover network rules could be removed",
+        ));
+    }
+    Ok(())
+}
+
 pub struct RouteOwnership {
     ip: Option<PathBuf>,
     before: BTreeSet<Vec<String>>,
     added: Mutex<Option<BTreeSet<Vec<String>>>>,
     native_before: BTreeSet<Vec<u8>>,
     native_added: Mutex<Option<BTreeSet<Vec<u8>>>>,
+    native_before_v6: Option<BTreeSet<Vec<u8>>>,
+    native_added_v6: Mutex<Option<BTreeSet<Vec<u8>>>>,
     first_priority: u64,
     fallback_priority: u64,
     table: String,
@@ -234,6 +444,8 @@ impl RouteOwnership {
             added: Mutex::new(None),
             native_before: BTreeSet::new(),
             native_added: Mutex::new(None),
+            native_before_v6: None,
+            native_added_v6: Mutex::new(None),
             first_priority: tun["iproute2_rule_index"].as_u64().unwrap_or(9000),
             fallback_priority: tun["iproute2_auto_redirect_fallback_rule_index"]
                 .as_u64()
@@ -251,6 +463,9 @@ impl RouteOwnership {
             AppError::message("ROUTING_INSPECTION_FAILED: a working ip -4 rule show is required to establish network ownership")
         })?;
         owner.native_before = native_rules().await?;
+        if !owner.nft_required {
+            owner.native_before_v6 = native_rules_v6().await;
+        }
         if owner
             .before
             .iter()
@@ -313,13 +528,12 @@ impl RouteOwnership {
             AppError::message("ROUTING_INSPECTION_FAILED: unable to record the core's policy rules")
         })?;
         let current = native_rules().await?;
-        *self.native_added.lock().unwrap_or_else(|e| e.into_inner()) = Some(
-            current
-                .difference(&self.native_before)
-                .filter(|rule| self.selected_native(rule))
-                .cloned()
-                .collect(),
-        );
+        let current_v6 = if self.native_before_v6.is_some() {
+            native_rules_v6().await
+        } else {
+            None
+        };
+        self.capture_native(&current, current_v6.as_ref());
         *self.added.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(after.difference(&self.before).cloned().collect());
         if self.nft_required {
@@ -329,15 +543,32 @@ impl RouteOwnership {
         Ok(())
     }
 
-    pub async fn capture(&self, pid: u32) -> AppResult<()> {
-        self.capture_memory().await?;
-        let ticks = start_ticks(pid).ok_or_else(|| {
-            AppError::message("CORE_EXITED: process disappeared before ownership recording")
-        })?;
-        *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, ticks));
+    fn capture_native(&self, current: &BTreeSet<Vec<u8>>, current_v6: Option<&BTreeSet<Vec<u8>>>) {
+        *self.native_added.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+            current
+                .difference(&self.native_before)
+                .filter(|rule| self.selected_native(rule))
+                .cloned()
+                .collect(),
+        );
+        if let (Some(before), Some(current)) = (&self.native_before_v6, current_v6) {
+            let first = u32::try_from(self.first_priority).unwrap_or(u32::MAX);
+            let added = current
+                .difference(before)
+                .filter(|rule| super::route_netlink::is_policy_v6_rule(rule, first))
+                .cloned()
+                .collect();
+            *self
+                .native_added_v6
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(added);
+        }
+    }
+
+    fn journal(&self, pid: u32, ticks: u64, incomplete: bool) -> AppResult<Journal> {
         let (boot, namespace) = context()?;
         let manager_pid = std::process::id();
-        let journal = Journal {
+        Ok(Journal {
             boot,
             namespace,
             pid,
@@ -347,28 +578,59 @@ impl RouteOwnership {
                 start_ticks,
             }),
             tun: self.tun.clone(),
-            rules: self
-                .added
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .unwrap_or_default(),
-            nft_handle: *self.nft_handle.lock().unwrap_or_else(|e| e.into_inner()),
-            native_rules: self
-                .native_added
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            rules: if incomplete {
+                BTreeSet::new()
+            } else {
+                self.added
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_default()
+            },
+            nft_handle: if incomplete {
+                None
+            } else {
+                *self.nft_handle.lock().unwrap_or_else(|e| e.into_inner())
+            },
+            native_rules: if incomplete {
+                None
+            } else {
+                self.native_added
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            },
+            native_rules_v6: if incomplete {
+                None
+            } else {
+                self.native_added_v6
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            },
+            incomplete,
             first_priority: self.first_priority,
             fallback_priority: self.fallback_priority,
             table: self.table.clone(),
+        })
+    }
+
+    pub async fn begin(&self, pid: u32) -> AppResult<()> {
+        // The readiness check reports an early exit together with the core's output.
+        let Some(ticks) = start_ticks(pid) else {
+            return Ok(());
         };
-        super::write_file_atomic(
-            &journal_path(),
-            &serde_json::to_string(&journal)?,
-            "network ownership",
-        )
-        .await
+        *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, ticks));
+        write_journal(&self.journal(pid, ticks, true)?).await
+    }
+
+    pub async fn capture(&self, pid: u32) -> AppResult<()> {
+        self.capture_memory().await?;
+        let ticks = start_ticks(pid).ok_or_else(|| {
+            AppError::message("CORE_EXITED: process disappeared before ownership recording")
+        })?;
+        *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, ticks));
+        write_journal(&self.journal(pid, ticks, false)?).await
     }
 
     pub async fn cleanup(&self) -> AppResult<()> {
@@ -416,7 +678,7 @@ impl RouteOwnership {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let delete: BTreeSet<Vec<u8>> = if let Some(recorded) = recorded {
+        let mut delete: BTreeSet<Vec<u8>> = if let Some(recorded) = recorded {
             current.intersection(&recorded).cloned().collect()
         } else {
             // Migrate old journals only when the exact displayed owned rule maps
@@ -444,6 +706,16 @@ impl RouteOwnership {
             }
             delete
         };
+        let recorded_v6 = self
+            .native_added_v6
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(recorded) = recorded_v6.filter(|rules| !rules.is_empty()) {
+            if let Some(current) = native_rules_v6().await {
+                delete.extend(current.intersection(&recorded).cloned());
+            }
+        }
         tokio::task::spawn_blocking(move || {
             for rule in delete {
                 super::route_netlink::delete_rule(&rule)?;
@@ -454,11 +726,9 @@ impl RouteOwnership {
         .map_err(|e| AppError::message(format!("ROUTE_CLEANUP_FAILED: {e}")))?
         .map_err(|e| AppError::context("ROUTE_CLEANUP_FAILED", e))?;
         let identity = *self.identity.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(bytes) = tokio::fs::read(journal_path()).await {
-            if let Ok(journal) = serde_json::from_slice::<Journal>(&bytes) {
-                if identity == Some((journal.pid, journal.start_ticks)) {
-                    let _ = tokio::fs::remove_file(journal_path()).await;
-                }
+        if let Some((pid, ticks)) = identity {
+            for path in journal_paths(&super::singbox::get_sing_box_home()) {
+                remove_matching_journal(&path, pid, ticks).await;
             }
         }
         Ok(())
@@ -500,36 +770,44 @@ impl RouteOwnership {
 
     fn selected_native(&self, rule: &[u8]) -> bool {
         let priority = super::route_netlink::priority(rule) as u64;
-        (self.nft_required && priority == 1)
-            || (self.first_priority..=self.first_priority.saturating_add(10)).contains(&priority)
-            || (priority == self.fallback_priority
-                && super::route_netlink::table(rule).to_string() == self.table)
+        let table = super::route_netlink::table(rule);
+        let action = rule.get(7).copied();
+        if self.nft_required && priority == 1 {
+            return action == Some(1);
+        }
+        if priority == self.fallback_priority {
+            return action == Some(1) && table.to_string() == self.table;
+        }
+        // The core uses only part of the reserved range. Keep other additions
+        // made during startup out of the snapshot, even when startup fails.
+        match (priority.checked_sub(self.first_priority), action) {
+            (Some(0 | 1 | 3), Some(1)) => table.to_string() == self.table,
+            (Some(2), Some(1)) => table == 254,
+            (Some(0 | 2), Some(2)) | (Some(2 | 10), Some(3)) => table == 0,
+            _ => false,
+        }
     }
 
-    pub async fn recover() -> AppResult<()> {
-        let bytes = match tokio::fs::read(journal_path()).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let journal: Journal = serde_json::from_slice(&bytes)?;
+    async fn recover_journal(path: &Path, journal: Journal) -> AppResult<()> {
         let (boot, namespace) = context()?;
-        if boot != journal.boot {
-            tokio::fs::remove_file(journal_path()).await?;
+        if journal.obsolete(&boot, namespace) {
+            remove_journal(path).await;
             return Ok(());
+        }
+        if namespace != journal.namespace {
+            return Err(AppError::message(
+                "NETWORK_RESOURCES_IN_USE: the recorded core or network namespace is still active",
+            ));
         }
         // The previous manager may have just died and sent PDEATHSIG to its core.
         // Give that exact process a bounded chance to finish graceful cleanup.
-        if namespace == journal.namespace {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            while start_ticks(journal.pid) == Some(journal.start_ticks)
-                && tokio::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while start_ticks(journal.pid) == Some(journal.start_ticks)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if namespace != journal.namespace
-            || start_ticks(journal.pid) == Some(journal.start_ticks)
+        if start_ticks(journal.pid) == Some(journal.start_ticks)
             || std::path::Path::new("/sys/class/net")
                 .join(&journal.tun)
                 .exists()
@@ -538,21 +816,84 @@ impl RouteOwnership {
                 "NETWORK_RESOURCES_IN_USE: the recorded core or network namespace is still active",
             ));
         }
+        if journal.incomplete {
+            if let super::route_netlink::LeftoverProof::Owned(remains) = scan_leftovers(
+                journal.first_priority,
+                journal.fallback_priority,
+                &journal.table,
+                &journal.tun,
+            )
+            .await?
+            {
+                delete_leftovers(remains, &journal.tun).await?;
+            }
+            remove_matching_journal(path, journal.pid, journal.start_ticks).await;
+            return Ok(());
+        }
         let owner = Self {
             ip: find_command(&command_search_dirs(), "ip"),
             before: BTreeSet::new(),
             added: Mutex::new(Some(journal.rules)),
             native_before: BTreeSet::new(),
             native_added: Mutex::new(journal.native_rules),
+            native_before_v6: None,
+            native_added_v6: Mutex::new(journal.native_rules_v6),
             first_priority: journal.first_priority,
             fallback_priority: journal.fallback_priority,
             table: journal.table,
             tun: journal.tun,
             nft_required: journal.nft_handle.is_some(),
             nft_handle: Mutex::new(journal.nft_handle),
-            identity: Mutex::new(Some((journal.pid, journal.start_ticks))),
+            // Recovery processes each file separately, even for the same PID.
+            identity: Mutex::new(None),
         };
-        owner.cleanup().await
+        owner.cleanup().await?;
+        remove_matching_journal(path, journal.pid, journal.start_ticks).await;
+        Ok(())
+    }
+
+    pub async fn has_usable_record(home: &Path) -> bool {
+        Self::has_usable_record_in(&journal_paths(home)).await
+    }
+
+    async fn has_usable_record_in(paths: &[PathBuf]) -> bool {
+        let Ok((boot, namespace)) = context() else {
+            return true;
+        };
+        for path in paths {
+            match read_journal(path, false).await {
+                Ok(Some(journal)) if !journal.obsolete(&boot, namespace) => return true,
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    async fn recover_paths(paths: &[PathBuf]) -> AppResult<()> {
+        let mut first_error = None;
+        for path in paths {
+            match read_journal(path, true).await {
+                Ok(Some(journal)) => {
+                    if let Err(error) = Self::recover_journal(path, journal).await {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    pub async fn recover() -> AppResult<()> {
+        let paths = journal_paths(&super::singbox::get_sing_box_home());
+        Self::recover_paths(&paths).await
     }
 }
 
@@ -561,6 +902,17 @@ async fn native_rules() -> AppResult<BTreeSet<Vec<u8>>> {
         .await
         .map_err(|e| AppError::message(format!("ROUTING_INSPECTION_FAILED: {e}")))?
         .map_err(|e| AppError::context("ROUTING_INSPECTION_FAILED", e))
+}
+
+async fn native_rules_v6() -> Option<BTreeSet<Vec<u8>>> {
+    match tokio::task::spawn_blocking(|| super::route_netlink::rules_family(libc::AF_INET6 as u8))
+        .await
+    {
+        Ok(Ok(rules)) => return Some(rules),
+        Ok(Err(error)) => tracing::debug!(%error, "Unable to inspect IPv6 policy rules"),
+        Err(error) => tracing::warn!(%error, "Unable to inspect IPv6 policy rules"),
+    }
+    None
 }
 
 fn legacy_rule_key(rule: &[String]) -> Option<(u32, u32)> {
@@ -581,7 +933,7 @@ fn legacy_rule_key(rule: &[String]) -> Option<(u32, u32)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use crate::services::routing::{self, RuntimePhase};
@@ -700,6 +1052,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_record_with_missing_proc_metadata_does_not_hide_the_next_core() {
+        let (home, mut child, mut record) = test_core("two-records", false);
+        // An exited, unreaped child still has a pidfd but no network namespace link.
+        let mut exited = std::process::Command::new("/bin/true").spawn().unwrap();
+        let handle = tokio::io::unix::AsyncFd::new(pidfd(exited.id()).unwrap()).unwrap();
+        let _ready = handle.readable().await.unwrap();
+        let first = home.join("old.json");
+        record["pid"] = exited.id().into();
+        fs::write(&first, record.to_string()).unwrap();
+        let found = LeftoverCore::find_in(&home, None, vec![first, home.join(JOURNAL_NAME)]);
+        exited.wait().unwrap();
+        assert_eq!(found.map(|core| core.pid()), child.id());
+        child.kill().await.unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_dead_manager_and_replaced_executable_are_recognized_only_in_failed_status() {
         let (home, mut child, mut record) = test_core("status", false);
         let mut manager = Command::new("sleep")
@@ -765,13 +1134,15 @@ mod tests {
         }
     }
 
-    fn owner() -> RouteOwnership {
+    pub(crate) fn owner() -> RouteOwnership {
         RouteOwnership {
             ip: Some("ip".into()),
             before: BTreeSet::new(),
             added: Mutex::new(None),
             native_before: BTreeSet::new(),
             native_added: Mutex::new(None),
+            native_before_v6: None,
+            native_added_v6: Mutex::new(None),
             first_priority: 9000,
             fallback_priority: 32768,
             table: "2022".into(),
@@ -824,5 +1195,271 @@ mod tests {
         .collect()]));
         *owner.native_added.lock().unwrap() = Some(BTreeSet::from([rule]));
         assert_eq!(owner.redirect_tables().unwrap(), BTreeSet::from([id]));
+    }
+
+    #[test]
+    fn failed_activation_selects_only_new_core_rules_even_with_a_foreign_addition() {
+        let mut owner = owner();
+        let preexisting =
+            hex::decode("02000000fc0000010000000008000f00e60700000800060029230000").unwrap();
+        owner.native_before.insert(preexisting.clone());
+        owner.native_before_v6 = Some(BTreeSet::new());
+        // A newer kernel may report an extra attribute on a rule we saw appear.
+        let core = hex::decode("02000000000000030000000008000600322300000800630000000000").unwrap();
+        let foreign =
+            hex::decode("02002000fe00000100000000080006002d23000008000200c000024d").unwrap();
+        let v6 = hex::decode("0a000000000000070000000008000f000000000008000e00ffffffff05001500000000000800060028230000").unwrap();
+        let mut foreign_v6 = v6.clone();
+        foreign_v6[7] = 8;
+        let current = BTreeSet::from([preexisting, core.clone(), foreign]);
+        let current_v6 = BTreeSet::from([v6.clone(), foreign_v6]);
+
+        let early = owner.journal(123, 456, true).unwrap();
+        assert!(
+            early.incomplete && early.native_rules.is_none() && early.native_rules_v6.is_none()
+        );
+        owner.capture_native(&current, Some(&current_v6));
+        let complete = owner.journal(123, 456, false).unwrap();
+        let complete: Journal =
+            serde_json::from_slice(&serde_json::to_vec(&complete).unwrap()).unwrap();
+        assert!(!complete.incomplete);
+        assert_eq!(complete.native_rules, Some(BTreeSet::from([core])));
+        assert_eq!(complete.native_rules_v6, Some(BTreeSet::from([v6])));
+    }
+
+    #[test]
+    fn ipv6_ownership_requires_two_snapshots_and_a_new_rule() {
+        let v6 = BTreeSet::from([hex::decode("0a00000000000007000000000800060028230000").unwrap()]);
+        let mut owner = owner();
+        owner.capture_native(&BTreeSet::new(), Some(&v6));
+        assert!(owner.native_added_v6.lock().unwrap().is_none());
+        owner.native_before_v6 = Some(v6.clone());
+        owner.capture_native(&BTreeSet::new(), None);
+        assert!(owner.native_added_v6.lock().unwrap().is_none());
+        owner.capture_native(&BTreeSet::new(), Some(&v6));
+        assert_eq!(
+            *owner.native_added_v6.lock().unwrap(),
+            Some(BTreeSet::new())
+        );
+    }
+
+    #[test]
+    fn both_locations_are_considered_and_old_records_are_complete() {
+        let data = Path::new("/home/miao/.miao").join(JOURNAL_NAME);
+        let runtime = Path::new("/run/miao").join(JOURNAL_NAME);
+        assert_eq!(
+            journal_paths_for(false, data.clone(), runtime.clone()),
+            vec![data.clone(), runtime]
+        );
+        assert_eq!(
+            journal_paths_for(false, data.clone(), data.clone()),
+            vec![data]
+        );
+
+        let old = br#"{"boot":"b","namespace":7,"pid":8,"start_ticks":9,"tun":"sing-tun","rules":[],"nft_handle":null,"first_priority":9000,"fallback_priority":32768,"table":"2022"}"#;
+        let old: Journal = serde_json::from_slice(old).unwrap();
+        assert!(!old.incomplete);
+        assert!(old.native_rules.is_none());
+        assert!(old.native_rules_v6.is_none());
+        assert!(old.manager.is_none());
+
+        let incomplete = serde_json::json!({
+            "boot":"b","namespace":7,"pid":8,"start_ticks":9,"tun":"sing-tun",
+            "rules":[],"nft_handle":null,"first_priority":9000,"fallback_priority":32768,
+            "table":"2022","incomplete":true
+        });
+        let parsed: Journal = serde_json::from_value(incomplete).unwrap();
+        assert!(parsed.incomplete);
+    }
+
+    #[tokio::test]
+    async fn an_embedded_instance_ignores_the_record_of_a_standalone_one() {
+        let (home, mut child, mut record) = test_core("embedded", false);
+        let data = home.join(JOURNAL_NAME);
+        let runtime = home.join("runtime").join(JOURNAL_NAME);
+        let standalone = journal_paths_for(false, data.clone(), runtime.clone());
+        let embedded = journal_paths_for(true, data.clone(), runtime);
+
+        assert!(LeftoverCore::find_in(&home, None, standalone.clone()).is_some());
+        assert!(LeftoverCore::find_in(&home, None, embedded.clone()).is_none());
+
+        // A live core in another namespace is refused at once.
+        record["namespace"] = (context().unwrap().1 + 1).into();
+        fs::write(&data, record.to_string()).unwrap();
+        assert!(RouteOwnership::has_usable_record_in(&standalone).await);
+        assert!(!RouteOwnership::has_usable_record_in(&embedded).await);
+        let refused = RouteOwnership::recover_paths(&standalone)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("NETWORK_RESOURCES_IN_USE"));
+        RouteOwnership::recover_paths(&embedded).await.unwrap();
+
+        // Once that core is dead, only its own instance may consume the record.
+        child.kill().await.unwrap();
+        RouteOwnership::recover_paths(&embedded).await.unwrap();
+        assert!(data.exists());
+        RouteOwnership::recover_paths(&standalone).await.unwrap();
+        assert!(!data.exists());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn records_in_both_places_are_processed_and_corrupt_files_do_not_block() {
+        let directory =
+            std::env::temp_dir().join(format!("miao-journal-recover-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let first = directory.join("data-network-ownership.json");
+        let second = directory.join("runtime-network-ownership.json");
+        let corrupt = directory.join("corrupt-network-ownership.json");
+        let record = serde_json::json!({
+            "boot":"previous-boot","namespace":1,"pid":2,"start_ticks":3,
+            "tun":"sing-tun","rules":[],"nft_handle":null,
+            "first_priority":9000,"fallback_priority":32768,"table":"2022",
+        });
+        fs::write(&first, record.to_string()).unwrap();
+        fs::write(&second, record.to_string()).unwrap();
+        fs::write(&corrupt, br#"{"boot":"truncated"#).unwrap();
+
+        assert!(read_journal(&corrupt, false).await.unwrap().is_none());
+        assert!(corrupt.exists());
+        RouteOwnership::recover_paths(&[first.clone(), second.clone(), corrupt.clone()])
+            .await
+            .unwrap();
+
+        assert!(!first.exists());
+        assert!(!second.exists());
+        assert!(!corrupt.exists());
+        fs::write(&corrupt, "").unwrap();
+        RouteOwnership::recover_paths(std::slice::from_ref(&corrupt))
+            .await
+            .unwrap();
+        assert!(!corrupt.exists());
+        assert!(
+            RouteOwnership::recover_paths(std::slice::from_ref(&directory))
+                .await
+                .is_err()
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failure_to_remove_a_stale_record_is_only_a_warning() {
+        let directory =
+            std::env::temp_dir().join(format!("miao-journal-stale-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let pid = std::process::id();
+        let mut previous = owner().journal(pid, 1, true).unwrap();
+        previous.boot = "previous".into();
+        // Removing a directory as a file fails even when tests run as root.
+        RouteOwnership::recover_journal(&directory, previous)
+            .await
+            .unwrap();
+        let mut other = owner().journal(pid, 1, true).unwrap();
+        other.namespace += 1;
+        RouteOwnership::recover_journal(&directory, other)
+            .await
+            .unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn another_namespace_is_abandoned_only_after_core_and_manager_exit() {
+        let mut core = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut manager = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let core_identity = Identity {
+            pid: core.id().unwrap(),
+            start_ticks: start_ticks(core.id().unwrap()).unwrap(),
+        };
+        let manager_identity = Identity {
+            pid: manager.id().unwrap(),
+            start_ticks: start_ticks(manager.id().unwrap()).unwrap(),
+        };
+        let mut journal = owner()
+            .journal(core_identity.pid, core_identity.start_ticks, true)
+            .unwrap();
+        journal.manager = Some(manager_identity);
+        let (boot, namespace) = context().unwrap();
+        journal.namespace = namespace + 1;
+        assert!(!journal.obsolete(&boot, namespace));
+        assert!(!foreign_namespace_abandoned(
+            core_identity,
+            Some(manager_identity)
+        ));
+        core.kill().await.unwrap();
+        core.wait().await.unwrap();
+        assert!(!journal.obsolete(&boot, namespace));
+        assert!(!foreign_namespace_abandoned(
+            core_identity,
+            Some(manager_identity)
+        ));
+        assert!(foreign_namespace_abandoned(core_identity, None));
+        manager.kill().await.unwrap();
+        manager.wait().await.unwrap();
+        assert!(journal.obsolete(&boot, namespace));
+        assert!(!journal.obsolete(&boot, journal.namespace));
+        assert!(foreign_namespace_abandoned(
+            core_identity,
+            Some(manager_identity)
+        ));
+    }
+
+    #[tokio::test]
+    async fn data_write_failure_falls_back_to_the_runtime_record() {
+        let directory =
+            std::env::temp_dir().join(format!("miao-journal-fallback-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let blocking_file = directory.join("not-a-directory");
+        fs::write(&blocking_file, "file").unwrap();
+        let primary = blocking_file.join(JOURNAL_NAME);
+        let runtime = directory.join("runtime").join(JOURNAL_NAME);
+
+        write_journal_content(false, &primary, &runtime, "record")
+            .await
+            .unwrap();
+
+        assert!(!primary.exists());
+        assert_eq!(fs::read_to_string(&runtime).unwrap(), "record");
+        assert!(read_journal(&primary, true).await.unwrap().is_none());
+        let writable = directory.join("data").join(JOURNAL_NAME);
+        write_journal_content(true, &writable, &runtime, "embedded")
+            .await
+            .unwrap();
+        assert!(!writable.exists());
+        assert_eq!(fs::read_to_string(&runtime).unwrap(), "embedded");
+        write_journal_content(false, &writable, &runtime, "standalone")
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&writable).unwrap(), "standalone");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ownership_record_writes_are_owner_only_and_atomic() {
+        let directory =
+            std::env::temp_dir().join(format!("miao-journal-write-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join(JOURNAL_NAME);
+        let temporary = directory.join("network-ownership.tmp");
+        write_journal_file(&path, "first").await.unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+
+        fs::write(&temporary, "interrupted write").unwrap();
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644)).unwrap();
+        let pending = fs::metadata(&temporary).unwrap().ino();
+        write_journal_file(&path, "second").await.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        let finished = fs::metadata(&path).unwrap();
+        assert_eq!(finished.ino(), pending);
+        assert_eq!(finished.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

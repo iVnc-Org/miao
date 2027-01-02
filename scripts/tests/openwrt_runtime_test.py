@@ -690,6 +690,52 @@ def isolated_suite(binary):
                 data_plane()
                 fixture.api("POST", "/api/service/stop")
             print("PASS forced core exit cleanup preserves unrelated rules and permits restart", flush=True)
+
+            # Process mode has no DNS guard. Freeze the manager so its child
+            # watcher cannot clean the rules before we simulate losing /tmp.
+            fixture.api("POST", "/api/mode", {"mode": "process"})
+            fixture.sync_config()
+            fixture.api("POST", "/api/service/start")
+            pid = fixture.api("GET", "/api/status")["data"]["pid"]
+            fixture.process.send_signal(signal.SIGSTOP)
+            os.kill(pid, signal.SIGKILL)
+            fixture.process.kill()
+            fixture.process.wait(5)
+            deadline = time.monotonic() + 5
+            while Path("/sys/class/net/sing-tun").exists() and time.monotonic() < deadline:
+                time.sleep(.05)
+            assert not Path("/sys/class/net/sing-tun").exists()
+            (fixture.runtime / "network-ownership.json").unlink()
+            runtime_state = Path.home() / ".miao" / "runtime.json"
+            runtime_state.write_text(json.dumps({"running": False, "user_stopped": True}))
+            fixture.start()
+            refused = fixture.api("POST", "/api/service/start", success=False)
+            assert not refused["success"] and "ROUTING_IN_USE" in refused["message"]
+            deadline = time.monotonic() + 5
+            rules = None
+            while not rules and time.monotonic() < deadline:
+                rules = fixture.api("GET", "/api/status")["data"].get("leftover_rules")
+                if not rules:
+                    time.sleep(.05)
+            assert rules
+            foreign = ("priority", "9005", "from", "192.0.2.77", "lookup", "main")
+            run(IP, "-4", "rule", "add", *foreign)
+            assert "leftover_rules" not in fixture.api("GET", "/api/status")["data"]
+            clear = "/api/service/leftover-rules/clear"
+            refused = fixture.api("POST", clear, {"rules": rules}, success=False)
+            assert not refused["success"] and "LEFTOVER_RULES_CHANGED" in refused["message"]
+            assert "9005:" in run(IP, "-4", "rule", "show")
+            run(IP, "-4", "rule", "del", *foreign)
+            fixture.api("POST", clear, {"rules": rules})
+            assert run(IP, "-4", "rule", "show") == baseline_rules
+            assert run(IP, "-4", "route", "show", "table", "all") == baseline_routes
+            assert not fixture.api("GET", "/api/status")["data"]["running"]
+            fixture.api("POST", "/api/service/start")
+            assert fixture.api("GET", "/api/status")["data"]["running"]
+            fixture.api("POST", "/api/service/stop")
+            fixture.api("POST", "/api/mode", {"mode": "global"})
+            print("PASS lost record requires confirmation and preserves foreign rules", flush=True)
+
             for strategy in ["policy_route"] + (["nftables"] if automatic == "nftables" else []):
                 fixture.set_routing(strategy)
                 fixture.api("POST", "/api/service/start")

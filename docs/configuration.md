@@ -16,7 +16,7 @@ Miao 会按以下顺序选择配置文件：
 
 如果启动时没有找到配置文件，Miao 只会使用内存中的默认配置并进入引导页面，不会主动写入空配置文件。只有通过面板添加订阅、添加节点、自动初始化 VPS，或其它需要持久化的配置变更时，才会写入配置文件。
 
-所有需要跨重启保留的数据默认集中在 `$HOME/.miao`：主配置 `config.yaml`、生成配置缓存 `config.json`、缓存元数据 `config.meta.json`、订阅节点 `sub_nodes.json`、代理池端口账本 `share_ports.json`、最后选择节点 `last_proxy.json` 和运行状态 `runtime.json`。目录权限在启动时收紧为 `0700`。从旧版本升级时，Miao 会把当前工作目录 `data/cache` 中尚未迁移的文件复制到该目录，不覆盖已经存在的新文件。
+所有需要跨重启保留的数据默认集中在 `$HOME/.miao`：主配置 `config.yaml`、生成配置缓存 `config.json`、缓存元数据 `config.meta.json`、订阅节点 `sub_nodes.json`、代理池端口账本 `share_ports.json`、最后选择节点 `last_proxy.json`、运行状态 `runtime.json` 和网络资源归属记录 `network-ownership.json`。目录权限在启动时收紧为 `0700`。从旧版本升级时，Miao 会把当前工作目录 `data/cache` 中尚未迁移的文件复制到该目录，不覆盖已经存在的新文件。
 
 sing-box 二进制和本次运行生成的 `config.json` 仍放在 `/tmp/miao-sing-box`，它们是可重建的运行产物，不属于持久化数据。Miao 重启后会从 `$HOME/.miao` 恢复上次的启动/停止状态、代理模式和节点选择；旧版 `runtime.json` 中的 `route_mode` 会被忽略。
 

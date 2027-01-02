@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import App from './App.jsx'
 import { AuthActionsContext } from './authActions.js'
 import { AuthGate } from './components/AuthGate.jsx'
-import { PrefsProvider } from './i18n.jsx'
+import { LOCALE_STORAGE_KEY, PrefsProvider } from './i18n.jsx'
 import { POLL_INTERVAL } from './utils.js'
 
 const special = '方向/😀 node'
@@ -570,4 +570,105 @@ it('offers the same restart for a leftover core and shows a failed request', asy
   expect(screen.getByText('Cannot restart')).toBeInTheDocument()
   expect(screen.getByRole('button', { name: '结束并重新启动' })).toBeEnabled()
   expect(fetch).toHaveBeenCalledWith('/api/status')
+})
+
+const leftoverRules = [
+  '9000: from all fwmark 0x2024 goto 9002',
+  'nftables: inet sing-box',
+]
+
+it('allows clearing when stopped even if the node list is empty', async () => {
+  const api = await panel({ running: false })
+  api.status = { running: false, mode: 'global', runtime: { phase: 'stopped' }, leftover_rules: leftoverRules }
+  await poll()
+  await act(async () => click('清理残留规则'))
+  expect(api.writes).toEqual([
+    ['POST', '/api/service/leftover-rules/clear', { rules: leftoverRules }],
+  ])
+})
+
+it('immediately shows the offer after a refused start without exposing the raw conflict', async () => {
+  const api = await panel()
+  api.configured = true
+  api.status = { running: false, mode: 'global', runtime: { phase: 'stopped' } }
+  await poll()
+  const error = 'Failed to start: ROUTING_IN_USE: busy'
+  api.status = {
+    ...api.status,
+    leftover_rules: leftoverRules,
+    runtime: { phase: 'failed', error },
+    warning: error,
+    recovery: { state: 'waiting', last_error: error },
+  }
+  fetch.mockResolvedValueOnce(Response.json({ success: false, message: error }, { status: 500 }))
+  await act(async () => click('启动服务'))
+  expect(screen.getByRole('button', { name: '清理并重新启动' })).toBeEnabled()
+  expect(screen.queryByText(/ROUTING_IN_USE/)).not.toBeInTheDocument()
+})
+
+it('clears leftover rules and then uses the normal start after a failed start', async () => {
+  const api = await panel()
+  api.configured = true
+  api.status = {
+    running: false,
+    mode: 'global',
+    leftover_rules: leftoverRules,
+    runtime: { phase: 'failed', error: 'Failed to start: ROUTING_IN_USE: busy' },
+    recovery: { state: 'gave_up' },
+  }
+  await poll()
+  await act(async () => click('清理并重新启动'))
+  expect(api.writes).toEqual([
+    ['POST', '/api/service/leftover-rules/clear', { rules: leftoverRules }],
+    ['POST', '/api/service/start', undefined],
+  ])
+  expect(screen.getByText('残留网络规则已清理')).toBeInTheDocument()
+})
+
+it('clears leftover rules without starting while pool mode is running', async () => {
+  const api = await panel()
+  api.status = {
+    running: true,
+    mode: 'pool',
+    pid: 11,
+    leftover_rules: leftoverRules,
+    runtime: { phase: 'ready' },
+  }
+  await poll()
+  await act(async () => click('清理残留规则'))
+  expect(api.writes).toEqual([
+    ['POST', '/api/service/leftover-rules/clear', { rules: leftoverRules }],
+  ])
+})
+
+it.each([
+  ['zh', '清理并重新启动', '残留规则有变化，列表已更新。请核对后再点一次。'],
+  ['en', 'Clear and restart', 'The leftover rules changed. Review the updated list and try again.'],
+])('reloads the status and explains a leftover-rule list conflict in %s', async (locale, button, message) => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
+  const api = await panel()
+  api.configured = true
+  api.status = {
+    running: false,
+    mode: 'global',
+    leftover_rules: leftoverRules,
+    runtime: { phase: 'failed', error: 'Failed to start: NFT_TABLE_IN_USE: busy' },
+  }
+  await poll()
+  fetch.mockResolvedValueOnce(Response.json({
+    success: false,
+    message: 'LEFTOVER_RULES_CHANGED: the leftover network rules changed',
+  }, { status: 409 }))
+  api.status = { ...api.status, leftover_rules: ['IPv6 9000: from all unreachable'] }
+  const statusReads = fetch.mock.calls.filter(([url]) => url === '/api/status').length
+  await act(async () => click(button))
+  const clearCalls = fetch.mock.calls.filter(([url, options]) => url === '/api/service/leftover-rules/clear' && options?.method === 'POST')
+  expect(clearCalls).toHaveLength(1)
+  expect(JSON.parse(clearCalls[0][1].body)).toEqual({ rules: leftoverRules })
+  expect(fetch.mock.calls.some(([url, options]) => url === '/api/service/start' && options?.method === 'POST')).toBe(false)
+  expect(fetch.mock.calls.filter(([url]) => url === '/api/status').length).toBeGreaterThan(statusReads)
+  expect(screen.getByText(message)).toBeInTheDocument()
+  expect(screen.queryByText(/LEFTOVER_RULES_CHANGED/)).not.toBeInTheDocument()
+  expect(screen.getByText('IPv6 9000: from all unreachable')).toBeInTheDocument()
+  expect(screen.queryByText(leftoverRules[0])).not.toBeInTheDocument()
 })

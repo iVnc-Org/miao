@@ -994,6 +994,7 @@ mod tests {
             ("PUT", "/api/autostart"),
             ("GET", "/api/status"),
             ("POST", "/api/service/restart"),
+            ("POST", "/api/service/leftover-rules/clear"),
             ("GET", "/api/nodes"),
             ("GET", "/api/subs"),
             ("PUT", "/api/subs/schedule"),
@@ -1099,7 +1100,11 @@ mod tests {
             app.clone().oneshot(websocket).await.unwrap().status(),
             StatusCode::FORBIDDEN
         );
-        for path in ["/api/service/stop", "/api/service/restart"] {
+        for path in [
+            "/api/service/stop",
+            "/api/service/restart",
+            "/api/service/leftover-rules/clear",
+        ] {
             let r = app
                 .clone()
                 .oneshot(req(

@@ -392,6 +392,9 @@ pub(crate) async fn start_locked(
                 dns: None,
                 output: output.clone(),
             });
+            if let Some(routes) = &routes {
+                routes.begin(pid).await?;
+            }
             // Also monitor a core retained after a DNS rollback failure.
             watch_child(state, epoch, pid);
             match wait_for_ready(state, &config, &plan, epoch, pid, &output).await {
@@ -1053,6 +1056,53 @@ mod tests {
         assert_eq!(
             startup_output_details(b"startup context\n", b"fatal error\n"),
             "stderr: fatal error\nstdout: startup context"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_core_that_exits_before_it_is_recorded_reports_its_own_error() {
+        let state = crate::test_support::app_state(Default::default());
+        let mut child = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                "echo 'FATAL[0000] listen tcp: address already in use' >&2; exit 1",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let output = super::capture_child_output(&mut child, None);
+        let pid = crate::test_support::set_child(&state, child).await;
+        // Wait for the exit without reaping it, then for the output reader.
+        tokio::task::spawn_blocking(move || {
+            use nix::libc::{siginfo_t, waitid, P_PID, WEXITED, WNOWAIT};
+            let mut info: siginfo_t = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { waitid(P_PID, pid, &mut info, WEXITED | WNOWAIT) },
+                0
+            );
+        })
+        .await
+        .unwrap();
+        while !output.text().contains("in use") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let routes = crate::services::route_cleanup::tests::owner();
+        routes.begin(pid).await.unwrap();
+        let plan = crate::services::routing::RoutingPlan {
+            requested: crate::models::TunRouting::Auto,
+            effective: super::EffectiveRouting::Nftables,
+            reason: None,
+            lan_interfaces: Vec::new(),
+        };
+        let error = super::wait_for_ready(&state, &serde_json::json!({}), &plan, 0, pid, &output)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "sing-box exited during startup with code 1: listen tcp: address already in use"
         );
     }
 
