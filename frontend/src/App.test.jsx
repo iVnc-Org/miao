@@ -503,6 +503,21 @@ it('opens live connections on a phone, filters and sorts them, and closes one or
   ])
 })
 
+it('shows each listed program once in connection rules', async () => {
+  const api = await panel()
+  const rules = [
+    [
+      'process_name=[curl curl (deleted) ssh ssh (deleted)] process_path=[/opt/My App/app /opt/My App/app (deleted)] => route(proxy)',
+      'process_name=[curl ssh] process_path=[/opt/My App/app] => route(proxy)',
+    ],
+    ['process_path=[/opt/ab b (deleted) /usr/bin/a /usr/bin/a (deleted)]', 'process_path=[/opt/ab b (deleted) /usr/bin/a]'],
+    ['domain_suffix=example.com => route(proxy)', 'domain_suffix=example.com => route(proxy)'],
+  ]
+  api.connections = rules.map(([rule], id) => ({ id: String(id), rule, chains: ['proxy'], metadata: {} }))
+  await act(async () => fireEvent.click(screen.getByTitle('查看连接统计')))
+  for (const [, shown] of rules) expect(screen.getByText(shown)).toBeVisible()
+})
+
 it('uses translated connection errors for controller failures', async () => {
   const api = await panel()
   api.connectionsError = true

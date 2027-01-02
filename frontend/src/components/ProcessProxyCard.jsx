@@ -53,7 +53,7 @@ function NameCheck({ diagnosis, program, names, observing, bypassNames, mode, on
   const contrary = observing && (mode === 'whitelist'
     ? program?.direct > 0 && !program.proxy
     : program?.proxy > 0 && !program.direct)
-  const warning = matched ? contrary : !included && state !== 'idle'
+  const warning = matched ? contrary : !included && state !== 'idle' && state !== 'replaced'
   const Mark = warning ? TriangleAlert : matched ? CircleCheck : Info
   let text
   if (matched) {

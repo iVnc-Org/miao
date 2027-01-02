@@ -2139,6 +2139,20 @@ fn parse_custom_rules(custom_rules: &[String]) -> Vec<serde_json::Value> {
     parsed
 }
 
+/// Linux reports a running program whose file was replaced as `path (deleted)`, and the
+/// core takes its name from that path. Match both, so an update does not change the exit.
+fn with_replaced_files(values: &[String]) -> Vec<String> {
+    let mut all = Vec::with_capacity(values.len() * 2);
+    for value in values {
+        all.push(value.clone());
+        let replaced = format!("{value} (deleted)");
+        if !value.ends_with(" (deleted)") && !values.contains(&replaced) {
+            all.push(replaced);
+        }
+    }
+    all
+}
+
 fn process_match_fields(
     process_match: &ProcessMatch,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -2146,13 +2160,13 @@ fn process_match_fields(
     if !process_match.names.is_empty() {
         fields.insert(
             "process_name".to_string(),
-            serde_json::json!(process_match.names),
+            serde_json::json!(with_replaced_files(&process_match.names)),
         );
     }
     if !process_match.paths.is_empty() {
         fields.insert(
             "process_path".to_string(),
-            serde_json::json!(process_match.paths),
+            serde_json::json!(with_replaced_files(&process_match.paths)),
         );
     }
     if !process_match.path_regex.is_empty() {
@@ -2828,6 +2842,13 @@ mod tests {
         })
     }
 
+    const LISTED_NAMES: [&str; 4] = [
+        "curl",
+        "curl (deleted)",
+        "git-remote-https",
+        "git-remote-https (deleted)",
+    ];
+
     fn process_proxy(mode: ProcessListMode) -> ProcessProxyConfig {
         ProcessProxyConfig {
             mode,
@@ -2995,16 +3016,10 @@ mod tests {
         assert_eq!(rules[0]["action"], "sniff");
         assert_eq!(rules[1]["inbound"], json!(["socks-in"]));
         assert_eq!(rules[1]["outbound"], "proxy");
-        assert_eq!(
-            rules[2]["process_name"],
-            json!(["curl", "git-remote-https"])
-        );
+        assert_eq!(rules[2]["process_name"], json!(LISTED_NAMES));
         assert_eq!(rules[2]["protocol"], "dns");
         assert_eq!(rules[2]["action"], "bypass");
-        assert_eq!(
-            rules[3]["process_name"],
-            json!(["curl", "git-remote-https"])
-        );
+        assert_eq!(rules[3]["process_name"], json!(LISTED_NAMES));
         assert_eq!(rules[3]["action"], "bypass");
         assert_eq!(rules[4]["action"], "hijack-dns");
     }
@@ -3032,10 +3047,7 @@ mod tests {
         assert_eq!(rules[1]["action"], "route");
         assert_eq!(rules[1]["outbound"], "proxy");
         assert_eq!(rules[2]["protocol"], "dns");
-        assert_eq!(
-            rules[2]["process_name"],
-            json!(["curl", "git-remote-https"])
-        );
+        assert_eq!(rules[2]["process_name"], json!(LISTED_NAMES));
         assert!(!rules.iter().any(|rule| {
             rule["protocol"] == "dns"
                 && rule.get("process_name").is_none()
@@ -3098,10 +3110,82 @@ mod tests {
             .iter()
             .find(|rule| rule.get("domain_suffix").is_some())
             .unwrap();
-        assert_eq!(
-            custom_rule["process_name"],
-            json!(["curl", "git-remote-https"])
-        );
+        assert_eq!(custom_rule["process_name"], json!(LISTED_NAMES));
+    }
+
+    #[test]
+    fn replaced_program_files_keep_matching_after_rendering_an_older_cache() {
+        use crate::services::routing::{resolve_with, NftCapability};
+
+        for (mode, expected_rules) in [
+            (ProcessListMode::Blacklist, 2),
+            (ProcessListMode::Whitelist, 4),
+        ] {
+            let mut tun_process = process_proxy(mode);
+            tun_process.r#match.paths = [
+                "/opt/My App/app",
+                "/usr/bin/a",
+                "/usr/bin/a (deleted)",
+                "/usr/bin/b (deleted)",
+            ]
+            .map(String::from)
+            .to_vec();
+            tun_process.r#match.path_regex = vec!["^/snap/.*/app$".to_string()];
+            let config = Config {
+                mode: ProxyMode::Process,
+                tun_process,
+                custom_rules: vec![
+                    r#"{"domain_suffix":["example.com"],"action":"route","outbound":"direct"}"#
+                        .to_string(),
+                ],
+                ..Default::default()
+            };
+            let saved = serde_yaml::to_string(&config).unwrap();
+            assert!(!saved.contains("curl (deleted)") && !saved.contains("app (deleted)"));
+
+            for nft in [NftCapability::Available, NftCapability::Unsupported(22)] {
+                let mut value =
+                    super::get_config_template(config.mode, &config.tun_process, &[], &[]).unwrap();
+                for rule in value["route"]["rules"].as_array_mut().unwrap() {
+                    if rule.get("process_name").is_some() {
+                        rule["process_name"] = json!(["curl", "git-remote-https"]);
+                        rule["process_path"] = json!(["/usr/bin/a"]);
+                    }
+                }
+                let plan = resolve_with(&config, nft, false).unwrap();
+                super::apply_runtime_routing(&config, &mut value, &plan).unwrap();
+
+                let rules = value["route"]["rules"].as_array().unwrap();
+                let listed: Vec<_> = rules
+                    .iter()
+                    .filter(|rule| rule.get("process_name").is_some())
+                    .collect();
+                assert_eq!(listed.len(), expected_rules, "{mode:?}");
+                for rule in &listed {
+                    assert_eq!(rule["process_name"], json!(LISTED_NAMES));
+                    assert_eq!(
+                        rule["process_path"],
+                        json!([
+                            "/opt/My App/app",
+                            "/opt/My App/app (deleted)",
+                            "/usr/bin/a",
+                            "/usr/bin/a (deleted)",
+                            "/usr/bin/b (deleted)",
+                        ])
+                    );
+                    assert_eq!(rule["process_path_regex"], json!(["^/snap/.*/app$"]));
+                }
+                let custom = rules
+                    .iter()
+                    .find(|rule| rule.get("domain_suffix").is_some())
+                    .unwrap();
+                assert_eq!(
+                    custom.get("process_name").is_some(),
+                    mode == ProcessListMode::Whitelist
+                );
+            }
+            assert_eq!(serde_yaml::to_string(&config).unwrap(), saved);
+        }
     }
 
     #[test]
