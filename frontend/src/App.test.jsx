@@ -76,6 +76,12 @@ async function panel({ setup, running = true, members = nodes, pending, phone = 
       if (!api.starting) api.status = { ...api.status, running: true, pid: 11 }
       return Response.json({ success: true, message: 'Subscription added and sing-box started', data: setup })
     }
+    if (url === '/api/subs/direct') {
+      if (api.directError) return Response.json({ success: false, message: api.directError }, { status: 500 })
+      await api.directPending
+      api.status = { ...api.status, sub_direct: body.enabled }
+      return Response.json({ success: true, message: 'saved', data: api.directData })
+    }
     if (url === '/api/subs' && api.subsRefresh) await api.subsRefresh
     const data = {
       '/api/auth/status': { configured: true, authenticated: true, csrf: 'session' },
@@ -671,4 +677,40 @@ it.each([
   expect(screen.queryByText(/LEFTOVER_RULES_CHANGED/)).not.toBeInTheDocument()
   expect(screen.getByText('IPv6 9000: from all unreachable')).toBeInTheDocument()
   expect(screen.queryByText(leftoverRules[0])).not.toBeInTheDocument()
+})
+
+it('saves direct downloads, stays busy meanwhile and keeps the old state after an error', async () => {
+  const api = await panel()
+  const toggle = screen.getByRole('switch', { name: '允许直连服务商下载订阅' })
+  expect(toggle).not.toBeChecked()
+  const saving = deferred()
+  api.directPending = saving.promise
+  await act(async () => { fireEvent.click(toggle) })
+  expect(api.writes.at(-1)).toEqual(['PUT', '/api/subs/direct', { enabled: true }])
+  expect(toggle).toBeDisabled()
+  expect(toggle).toHaveAttribute('aria-busy', 'true')
+  await act(async () => { saving.resolve() })
+  expect(toggle).toBeEnabled()
+  expect(toggle).toBeChecked()
+  expect(screen.queryByText(/下次启动代理后生效/)).not.toBeInTheDocument()
+
+  api.directError = 'restart failed'
+  await act(async () => { fireEvent.click(toggle) })
+  expect(screen.getByText('无法更改直连下载设置：restart failed')).toBeInTheDocument()
+  expect(toggle).toBeEnabled()
+  expect(toggle).toBeChecked()
+})
+
+it.each([
+  ['zh', '允许直连服务商下载订阅', '已保存。当前节点没有响应，下次启动代理后生效'],
+  ['en', 'Allow direct subscription downloads', 'Saved. The current node does not answer, so this takes effect the next time the proxy starts'],
+])('tells in %s that direct downloads wait for the next start', async (locale, name, note) => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
+  const api = await panel()
+  api.directData = { next_start: true }
+  const toggle = screen.getByRole('switch', { name })
+  await act(async () => { fireEvent.click(toggle) })
+  expect(screen.getByText(note)).toBeInTheDocument()
+  expect(toggle).toBeChecked()
+  window.localStorage.removeItem(LOCALE_STORAGE_KEY)
 })

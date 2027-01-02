@@ -28,7 +28,7 @@ use crate::services::{
         hydrate_sub_status, is_local_subscription, load_sub_nodes, save_sub_nodes, StoredNode,
         SubNodeStore,
     },
-    subscription::{parse_subscription_text, SubFetchFailure},
+    subscription::{fetch_sub_within, parse_subscription_text, SubFetchFailure},
     write_file_atomic,
 };
 use crate::state::AppState;
@@ -109,7 +109,7 @@ pub async fn save_config_to(path: &Path, config: &Config) -> AppResult<()> {
 }
 
 pub async fn save_config_cache(config: &Config) {
-    let (_, plan, _) = match super::routing::read_plan().await {
+    let (mut runtime, plan, _) = match super::routing::read_plan().await {
         Ok(prepared) => prepared,
         Err(error) => {
             error!(%error, "Refusing to cache unprepared runtime config");
@@ -125,7 +125,15 @@ pub async fn save_config_cache(config: &Config) {
         return;
     }
 
-    if let Err(e) = tokio::fs::copy(&config_path, &cache_path).await {
+    let saved = if super::sub_direct::remove(&mut runtime) {
+        write_file_atomic(&cache_path, &runtime.to_string(), "config cache").await
+    } else {
+        tokio::fs::copy(&config_path, &cache_path)
+            .await
+            .map(|_| ())
+            .map_err(AppError::from)
+    };
+    if let Err(e) = saved {
         error!("Failed to save config cache: {}", e);
         return;
     }
@@ -273,6 +281,7 @@ pub async fn restore_config_from_cache(config: &Config, state: &Arc<AppState>) -
     validate_sing_box_config()
         .await
         .map_err(|e| AppError::context("Cached config validation failed", e))?;
+    super::sub_direct::remove(&mut cached_config);
     write_file_atomic(
         &cache,
         &serde_json::to_string(&cached_config)?,
@@ -858,21 +867,7 @@ async fn fetch_remote_subscription(
     client: &reqwest::Client,
     diagnoser: Arc<crate::services::subscription_diagnostics::RefreshDiagnoser>,
 ) -> Result<crate::services::subscription::FetchResult, SubFetchFailure> {
-    let fetch_timeout = diagnoser.timings().fetch_timeout;
-    let fetch = async move {
-        match tokio::time::timeout(
-            fetch_timeout,
-            crate::services::subscription::fetch_sub_structured(sub, client),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(SubFetchFailure::new(
-                crate::models::SubFailureKind::Timeout,
-                "subscription request timed out",
-            )),
-        }
-    };
+    let fetch = fetch_sub_within(sub, client, diagnoser.timings().fetch_timeout);
     tokio::pin!(fetch);
 
     if !diagnoser.through_proxy() {
@@ -927,6 +922,51 @@ pub(super) enum RefreshKind {
     Scheduled,
 }
 
+async fn fetch_through_proxy_or_directly(
+    sub: &str,
+    state: &Arc<AppState>,
+    diagnoser: Arc<crate::services::subscription_diagnostics::RefreshDiagnoser>,
+    kind: RefreshKind,
+) -> Result<super::subscription::FetchResult, SubFetchFailure> {
+    let first = fetch_remote_subscription(sub, &state.external_client, diagnoser.clone()).await;
+    let mut failure = match first {
+        Err(failure)
+            if diagnoser.through_proxy() && super::sub_direct::may_help(failure.failure.kind) =>
+        {
+            failure
+        }
+        result => return result,
+    };
+    if kind == RefreshKind::Scheduled
+        && super::sub_schedule::eligible_pid(state, std::time::Instant::now())
+            .await
+            .is_none()
+    {
+        return Err(failure);
+    }
+    // Checked last, right before the request.
+    let Some(inbound) = super::sub_direct::allowed(state).await else {
+        return Err(failure);
+    };
+    match inbound.fetch(sub, diagnoser.timings().fetch_timeout).await {
+        Some(Ok(mut result)) => {
+            let target = super::subscription::subscription_log_target(sub);
+            info!(target = %target, "Subscription downloaded directly after the proxied request failed");
+            result.notes.push(super::sub_direct::NOTE.into());
+            return Ok(result);
+        }
+        Some(Err(direct)) => {
+            failure.diagnostic = format!("{}; directly: {}", failure.diagnostic, direct.diagnostic);
+            failure.failure.direct = Some(crate::models::DirectFailure {
+                kind: direct.failure.kind,
+                http_status: direct.failure.http_status,
+            });
+        }
+        None => {}
+    }
+    Err(failure)
+}
+
 pub(super) type SubscriptionResults = Vec<(
     String,
     Result<super::subscription::FetchResult, SubFetchFailure>,
@@ -976,7 +1016,7 @@ pub(super) async fn fetch_subscriptions_with_diagnoser(
                         // A stop during an earlier batch must not send queued requests directly.
                         return None;
                     }
-                    fetch_remote_subscription(&sub, &state.external_client, diagnoser).await
+                    fetch_through_proxy_or_directly(&sub, &state, diagnoser, kind).await
                 };
 
                 if kind == RefreshKind::Scheduled {
@@ -1257,10 +1297,7 @@ fn record_fetch_failure(
 }
 
 pub(crate) fn subscription_requests_use_proxy(config: &Config, core_running: bool) -> bool {
-    core_running
-        && (config.mode == ProxyMode::Global
-            || (config.mode == ProxyMode::Process
-                && config.tun_process.mode == ProcessListMode::Blacklist))
+    core_running && config.proxies_subscriptions()
 }
 
 pub(super) fn refresh_diagnoser_for(
@@ -1390,6 +1427,11 @@ pub(super) async fn merge_subscription_results(
                             previous.stale = false;
                             previous.failure = None;
                             previous.last_error = None;
+                            let note = super::sub_direct::NOTE;
+                            previous.parse_details.retain(|detail| detail != note);
+                            if details.iter().any(|detail| detail == note) {
+                                previous.parse_details.push(note.into());
+                            }
                             fetch_errors.insert(url, previous.parse_warning.clone());
                             continue;
                         }
@@ -2080,6 +2122,7 @@ fn build_sing_box_config(
     if let Some(arr) = sing_box_config["outbounds"].as_array_mut() {
         arr.extend(outbounds);
     }
+    super::sub_direct::apply(config, &mut sing_box_config)?;
 
     Ok(sing_box_config)
 }
@@ -2329,6 +2372,7 @@ pub fn apply_runtime_routing(
     value["route"]["final"] = route_final(config.mode, &process).into();
     normalize_runtime_dns(value);
     apply_local_dns(config.mode, value)?;
+    super::sub_direct::apply(config, value)?;
     super::routing::apply(value, plan)
 }
 
@@ -2446,6 +2490,7 @@ mod tests {
     };
     use crate::services::share_ports::SharePortMap;
     use crate::services::sub_nodes::{SubNodeStore, LOCAL_SUBSCRIPTION_PREFIX};
+    use crate::services::subscription::SubFetchFailure;
     use crate::test_support::app_state;
     use axum::{
         extract::{Path, State},
@@ -2456,7 +2501,7 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use tokio::sync::watch;
 
     #[test]
@@ -2631,19 +2676,27 @@ mod tests {
     fn target_core_accepts_all_modes() {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        for (mode, process_mode) in [
+        for (mode, process_mode, sub_direct) in [
             (ProxyMode::Global, ProcessListMode::Blacklist),
             (ProxyMode::Process, ProcessListMode::Blacklist),
             (ProxyMode::Process, ProcessListMode::Whitelist),
             (ProxyMode::Pool, ProcessListMode::Blacklist),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|(mode, list)| [(mode, list, false), (mode, list, true)])
+        {
             let config = Config {
                 mode,
                 tun_process: process_proxy(process_mode),
+                sub_direct,
                 ..Default::default()
             };
             let mut built = build_sing_box_config(&config, vec!["test-node".into()],
                 vec![json!({"type":"socks","tag":"test-node","server":"127.0.0.1","server_port":1080})], vec![], vec![]).unwrap();
+            assert_eq!(
+                crate::services::sub_direct::Inbound::of(&built).is_some(),
+                sub_direct && config.proxies_subscriptions()
+            );
             crate::services::startup::pin_selector(&mut built, "test-node").unwrap();
             for rule in built["route"]["rule_set"].as_array_mut().unwrap() {
                 let filename = if rule["tag"] == "chinaip" {
@@ -3456,9 +3509,346 @@ mod tests {
     }
 
     #[test]
-    fn config_cache_fingerprint_ignores_subscription_schedule() {
+    fn direct_downloads_are_the_first_rule_of_every_render_and_off_changes_nothing() {
+        use crate::services::sub_direct::{remove, Inbound};
+        for (mode, list, proxied) in [
+            (ProxyMode::Global, ProcessListMode::Blacklist, true),
+            (ProxyMode::Process, ProcessListMode::Blacklist, true),
+            (ProxyMode::Process, ProcessListMode::Whitelist, false),
+            (ProxyMode::Pool, ProcessListMode::Blacklist, false),
+        ] {
+            let off = Config {
+                mode,
+                tun_process: process_proxy(list),
+                custom_rules: vec![r#"{"domain":["example.com"],"outbound":"proxy"}"#.into()],
+                ..Default::default()
+            };
+            let on = Config {
+                sub_direct: true,
+                ..off.clone()
+            };
+            let build = |config: &Config| {
+                build_sing_box_config(
+                    config,
+                    vec!["manual-a".into()],
+                    vec![manual_outbound()],
+                    vec![],
+                    vec![],
+                )
+                .unwrap()
+            };
+            let plan = super::super::routing::resolve_with(
+                &off,
+                super::super::routing::NftCapability::Available,
+                false,
+            )
+            .unwrap();
+            let baseline = build(&off);
+            let mut baseline_restored = baseline.clone();
+            super::apply_runtime_routing(&off, &mut baseline_restored, &plan).unwrap();
+            let without = |value: &serde_json::Value| {
+                let mut value = value.clone();
+                remove(&mut value);
+                value
+            };
+
+            let mut value = build(&on);
+            assert_eq!(Inbound::of(&value).is_some(), proxied);
+            assert_eq!(without(&value), baseline);
+            for _ in 0..2 {
+                super::apply_runtime_routing(&on, &mut value, &plan).unwrap();
+                assert_eq!(Inbound::of(&value).is_some(), proxied);
+                assert_eq!(without(&value), baseline_restored);
+                let count = value["inbounds"].as_array().unwrap().len();
+                let before = baseline_restored["inbounds"].as_array().unwrap().len();
+                assert_eq!(count, before + usize::from(proxied));
+            }
+            super::apply_runtime_routing(&off, &mut value, &plan).unwrap();
+            assert_eq!(value, baseline_restored);
+        }
+    }
+
+    #[tokio::test]
+    async fn config_cache_never_contains_the_direct_inbound() {
+        let _runtime_lock = crate::test_support::runtime_dir_lock().lock().await;
+        let _store_lock = crate::test_support::subscription_store_lock().lock().await;
+        let mut plan = crate::test_support::write_pool_runtime_plan(0).await;
+        plan.effective = super::super::routing::EffectiveRouting::Nftables;
+        let config = Config {
+            sub_direct: true,
+            ..Default::default()
+        };
+        let mut value = json!({
+            "inbounds":[{"type":"tun","tag":"tun-in"}], "route":{"rules":[{"action":"sniff"}]}
+        });
+        let plain = value.clone();
+        crate::services::sub_direct::apply(&config, &mut value).unwrap();
+        assert_ne!(value, plain);
+        super::super::routing::write_config(&value, &plan, 0)
+            .await
+            .unwrap();
+        super::save_config_cache(&config).await;
+        let cached = tokio::fs::read_to_string(super::get_config_cache_path())
+            .await
+            .unwrap();
+        let _ = tokio::fs::remove_file(super::get_config_cache_path()).await;
+        let _ = tokio::fs::remove_file(super::get_config_cache_meta_path()).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&cached).unwrap(),
+            plain
+        );
+    }
+
+    const DIRECT_PASSWORD: &str = "inbound-password";
+
+    /// Stands in for the core's inbound and, behind it, for the provider. Without an answer the
+    /// provider cannot be reached.
+    async fn fake_direct_inbound(answer: Option<&'static str>) -> (u16, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let serve = move |mut socket: tokio::net::TcpStream, seen: Arc<Mutex<Vec<String>>>| async move {
+            let mut head = [0; 2];
+            socket.read_exact(&mut head).await?;
+            let mut methods = vec![0; head[1].into()];
+            socket.read_exact(&mut methods).await?;
+            assert!(methods.contains(&2), "credentials must be offered");
+            socket.write_all(&[5, 2]).await?;
+            socket.read_exact(&mut head).await?;
+            let mut user = vec![0; head[1].into()];
+            socket.read_exact(&mut user).await?;
+            let mut password = vec![0; socket.read_u8().await?.into()];
+            socket.read_exact(&mut password).await?;
+            if user != b"miao" || password != DIRECT_PASSWORD.as_bytes() {
+                return socket.write_all(&[1, 1]).await;
+            }
+            socket.write_all(&[1, 0]).await?;
+            let mut connect = [0; 4];
+            socket.read_exact(&mut connect).await?;
+            let length = match connect[3] {
+                1 => 4,
+                3 => socket.read_u8().await?.into(),
+                other => panic!("unexpected address type {other}"),
+            };
+            socket.read_exact(&mut vec![0; length + 2]).await?;
+            let Some(answer) = answer else {
+                seen.lock().unwrap().push("unreachable".into());
+                return socket.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            };
+            socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await?);
+            }
+            seen.lock()
+                .unwrap()
+                .push(String::from_utf8(request).unwrap());
+            socket.write_all(answer.as_bytes()).await
+        };
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let _ = serve(socket, seen.clone()).await;
+            }
+        });
+        (port, requests)
+    }
+
+    const DIRECT_NODES: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nproxies:\n  - {name: direct-node, type: ss, server: example.com, port: 8388, cipher: aes-128-gcm, password: password}\n";
+
+    async fn refusing_provider(status: axum::http::StatusCode) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/sub", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let app = axum::Router::new().fallback(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(status)
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, count)
+    }
+
+    async fn state_with_direct_inbound(port: u16, password: &str) -> Arc<crate::state::AppState> {
+        let state = app_state(Config {
+            sub_direct: true,
+            sub_update_hours: Some(24),
+            ..Default::default()
+        });
+        crate::test_support::fake_core(&state).await;
+        let mut process = state.sing_process.lock().await;
+        let core = process.as_mut().unwrap();
+        core.sub_direct = Some(crate::services::sub_direct::Inbound::for_test(
+            port, password,
+        ));
+        core.started_at = std::time::Instant::now() - std::time::Duration::from_secs(300);
+        drop(process);
+        state.wanted_state.lock().await.state.running = true;
+        state
+    }
+
+    async fn fetch_one(
+        state: &Arc<crate::state::AppState>,
+        url: &str,
+        kind: super::RefreshKind,
+    ) -> Result<crate::services::subscription::FetchResult, SubFetchFailure> {
+        let clash = controlled_clash(ControlledCheckOutcome::Dead).await;
+        clash.probe_release.send_replace(true);
+        let diagnoser = controlled_diagnoser(clash.base, std::time::Duration::from_secs(4));
+        let store = SubNodeStore::default();
+        super::fetch_subscriptions_with_diagnoser(&[url.into()], &store, state, diagnoser, kind)
+            .await
+            .pop()
+            .unwrap()
+            .1
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_broken_proxied_request_is_repeated_once_without_the_proxy() {
+        let (port, requests) = fake_direct_inbound(Some(DIRECT_NODES)).await;
+        let state = state_with_direct_inbound(port, DIRECT_PASSWORD).await;
+        let (refused, count) = refusing_provider(axum::http::StatusCode::FORBIDDEN).await;
+        let (dead, close, _closed) = close_on_signal_server().await;
+        close.send_replace(true);
+        let dead = format!("http://{dead}/sub");
+        for (expected, (url, kind)) in [
+            (&refused, super::RefreshKind::Standard),
+            (&refused, super::RefreshKind::Scheduled),
+            (&dead, super::RefreshKind::Standard),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let result = fetch_one(&state, url, kind).await.unwrap();
+            assert_eq!(result.node_names, ["direct-node"]);
+            assert_eq!(result.details(), [crate::services::sub_direct::NOTE]);
+            assert_eq!(requests.lock().unwrap().len(), expected + 1);
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        let request = requests.lock().unwrap()[0].to_lowercase();
+        assert!(request.starts_with("get /sub "));
+        assert!(request.contains(concat!("user-agent: miao/", env!("CARGO_PKG_VERSION"))));
+    }
+
+    #[tokio::test]
+    async fn a_failed_direct_attempt_is_reported_after_the_proxied_failure() {
+        use crate::models::{DirectFailure, SubFailureKind};
+        let (url, _) = refusing_provider(axum::http::StatusCode::FORBIDDEN).await;
+        for (answer, kind, http_status) in [
+            (
+                Some("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n"),
+                SubFailureKind::ProviderError,
+                Some(503),
+            ),
+            (None, SubFailureKind::Connect, None),
+        ] {
+            let (port, requests) = fake_direct_inbound(answer).await;
+            let state = state_with_direct_inbound(port, DIRECT_PASSWORD).await;
+            let failure = fetch_one(&state, &url, super::RefreshKind::Standard)
+                .await
+                .unwrap_err()
+                .failure;
+            assert_eq!(failure.kind, SubFailureKind::AccessDenied);
+            assert_eq!(failure.http_status, Some(403));
+            assert_eq!(failure.direct, Some(DirectFailure { kind, http_status }));
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_direct_inbound_leaves_the_proxied_failure_unchanged() {
+        let (url, _) = refusing_provider(axum::http::StatusCode::FORBIDDEN).await;
+        let (port, requests) = fake_direct_inbound(Some(DIRECT_NODES)).await;
+        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = unused.local_addr().unwrap().port();
+        drop(unused);
+        for (port, password) in [
+            (closed, DIRECT_PASSWORD),
+            (port, "password of another core"),
+        ] {
+            let state = state_with_direct_inbound(port, password).await;
+            let error = fetch_one(&state, &url, super::RefreshKind::Standard)
+                .await
+                .unwrap_err();
+            assert_eq!(error.failure.http_status, Some(403));
+            assert_eq!(error.failure.direct, None);
+            assert!(!error.diagnostic.contains("directly"));
+        }
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_directly_unless_it_is_allowed_at_that_moment() {
+        let (port, requests) = fake_direct_inbound(Some(DIRECT_NODES)).await;
+        let state = state_with_direct_inbound(port, DIRECT_PASSWORD).await;
+        let (url, _) = refusing_provider(StatusCode::FORBIDDEN).await;
+        let standard = super::RefreshKind::Standard;
+        let refused = |result: Result<_, SubFetchFailure>| {
+            assert_eq!(result.unwrap_err().failure.direct, None);
+            assert!(requests.lock().unwrap().is_empty());
+        };
+
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            let (url, _) = refusing_provider(status).await;
+            refused(fetch_one(&state, &url, standard).await);
+        }
+
+        let unproxied = crate::services::subscription_diagnostics::RefreshDiagnoser::new(
+            false,
+            state.http_client.clone(),
+            Default::default(),
+        );
+        let urls = [url.clone()];
+        let store = SubNodeStore::default();
+        refused(
+            super::fetch_subscriptions_with_diagnoser(&urls, &store, &state, unproxied, standard)
+                .await
+                .pop()
+                .unwrap()
+                .1,
+        );
+
+        let switching_off = state.sub_direct_off.hold();
+        refused(fetch_one(&state, &url, standard).await);
+        drop(switching_off);
+
+        state.config.write().await.sub_direct = false;
+        refused(fetch_one(&state, &url, standard).await);
+        state.config.write().await.sub_direct = true;
+
+        state.config.write().await.mode = ProxyMode::Pool;
+        refused(fetch_one(&state, &url, standard).await);
+        state.config.write().await.mode = ProxyMode::Global;
+
+        // The user stops the core while the provider's refusal is still on its way.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stopping = format!("http://{}/sub", listener.local_addr().unwrap());
+        let stopped = state.clone();
+        let app = Router::new().fallback(move || async move {
+            stopped.wanted_state.lock().await.state.user_stopped = true;
+            StatusCode::FORBIDDEN
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        refused(fetch_one(&state, &stopping, super::RefreshKind::Scheduled).await);
+        assert!(state.wanted_state.lock().await.state.user_stopped);
+
+        let mut process = state.sing_process.lock().await.take().unwrap();
+        refused(fetch_one(&state, &url, standard).await);
+        process.child.kill().await.unwrap();
+        *state.sing_process.lock().await = Some(process);
+        refused(fetch_one(&state, &url, standard).await);
+    }
+
+    #[test]
+    fn config_cache_fingerprint_ignores_subscription_settings() {
         let enabled = Config {
             sub_update_hours: Some(24),
+            sub_direct: true,
             ..Default::default()
         };
         assert_eq!(

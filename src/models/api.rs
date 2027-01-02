@@ -113,6 +113,16 @@ pub struct SubFailure {
     pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// The attempt without the proxy that followed this failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<DirectFailure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectFailure {
+    pub kind: SubFailureKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
 }
 
 impl SubFailure {
@@ -121,6 +131,7 @@ impl SubFailure {
             kind,
             http_status: None,
             node: None,
+            direct: None,
         }
     }
 
@@ -129,6 +140,7 @@ impl SubFailure {
             kind,
             http_status: Some(status),
             node: None,
+            direct: None,
         }
     }
 }
@@ -212,6 +224,7 @@ pub struct StatusData {
     pub runtime: crate::services::routing::RuntimeStatus,
     pub node_health: NodeHealth,
     pub sub_update: SubUpdateStatus,
+    pub sub_direct: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

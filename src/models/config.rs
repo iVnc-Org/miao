@@ -310,6 +310,17 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub sub_update_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sub_direct: bool,
+}
+
+impl Config {
+    /// Whether a running core sends subscription requests through the node.
+    pub fn proxies_subscriptions(&self) -> bool {
+        self.mode == ProxyMode::Global
+            || (self.mode == ProxyMode::Process
+                && self.tun_process.mode == ProcessListMode::Blacklist)
+    }
 }
 
 pub const MAX_SUB_UPDATE_HOURS: u32 = 720;
@@ -471,6 +482,17 @@ nodes: []
         assert_eq!(pool.listen, "0.0.0.0");
         assert_eq!(pool.base_port, 50000);
         assert!(!pool.has_auth());
+    }
+
+    #[test]
+    fn direct_downloads_are_off_and_omitted_by_default() {
+        let off: Config = serde_yaml::from_str("mode: global").unwrap();
+        assert!(!off.sub_direct);
+        assert!(!serde_yaml::to_string(&off).unwrap().contains("sub_direct"));
+        let on: Config = serde_yaml::from_str("sub_direct: true").unwrap();
+        let yaml = serde_yaml::to_string(&on).unwrap();
+        assert!(yaml.contains("sub_direct: true"));
+        assert!(serde_yaml::from_str::<Config>(&yaml).unwrap().sub_direct);
     }
 
     #[test]

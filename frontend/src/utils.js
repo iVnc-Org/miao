@@ -73,6 +73,12 @@ export function shortenForeignText(value, maxLength = 48) {
 }
 
 export function subFailureText(failure, t) {
+  const text = failureReason(failure, t)
+  return failure?.direct
+    ? text + t('subs.failureDirect', { reason: failureReason(failure.direct, t) }) : text
+}
+
+function failureReason(failure, t) {
   const kind = failure?.kind || 'unknown'
   const status = failure?.http_status ?? ''
   const node = failure?.node ? shortenForeignText(failure.node) : ''

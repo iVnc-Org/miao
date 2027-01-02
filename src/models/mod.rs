@@ -5,10 +5,10 @@ pub mod proxy;
 pub mod version;
 
 pub use api::{
-    ApiResponse, ConnectivityResult, ContentSubRequest, LeftoverRulesRequest, ModeRequest,
-    NodeHealth, NodeHealthState, RefreshFailure, RefreshSubsData, ReplaceSubRequest, SelectionLost,
-    ShareEndpoint, ShareTestRequest, ShareTestResult, StatusData, SubFailure, SubFailureData,
-    SubFailureKind, SubRequest, SubState, SubStatus,
+    ApiResponse, ConnectivityResult, ContentSubRequest, DirectFailure, LeftoverRulesRequest,
+    ModeRequest, NodeHealth, NodeHealthState, RefreshFailure, RefreshSubsData, ReplaceSubRequest,
+    SelectionLost, ShareEndpoint, ShareTestRequest, ShareTestResult, StatusData, SubFailure,
+    SubFailureData, SubFailureKind, SubRequest, SubState, SubStatus,
 };
 pub use config::{
     BypassAction, Config, PoolConfig, ProcessListMode, ProcessMatch, ProcessProxyConfig, ProxyMode,

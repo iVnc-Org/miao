@@ -24,6 +24,7 @@ pub struct AppState {
     pub restart: Mutex<()>,
     pub sub_status: Mutex<HashMap<String, SubStatus>>,
     pub sub_schedule: StdMutex<crate::services::sub_schedule::Schedule>,
+    pub sub_direct_off: crate::services::sub_direct::SwitchingOff,
     pub config_warning: Mutex<Option<String>>,
     pub config_source: Mutex<Option<String>>,
     pub initializing: AtomicBool,
@@ -119,6 +120,7 @@ impl AppState {
             restart: Mutex::new(()),
             sub_status: Mutex::new(HashMap::new()),
             sub_schedule: StdMutex::default(),
+            sub_direct_off: Default::default(),
             config_warning: Mutex::new(None),
             config_source: Mutex::new(None),
             initializing: AtomicBool::new(true),
@@ -156,6 +158,7 @@ pub struct SingBoxProcess {
     pub firewall: Option<Arc<crate::services::firewall::Fw3Rules>>,
     pub routes: Option<Arc<crate::services::route_cleanup::RouteOwnership>>,
     pub dns: Option<crate::services::openwrt_dns::DnsLease>,
+    pub sub_direct: Option<crate::services::sub_direct::Inbound>,
     pub output: Arc<crate::services::singbox::ChildOutput>,
 }
 

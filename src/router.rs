@@ -19,7 +19,8 @@ use crate::handlers::{
     share::{get_share, get_share_endpoints, set_share, test_share_endpoint},
     static_assets::{serve_favicon, serve_index},
     subs::{
-        add_sub, add_sub_content, delete_sub, get_subs, refresh_subs, replace_sub, set_sub_schedule,
+        add_sub, add_sub_content, delete_sub, get_subs, refresh_subs, replace_sub, set_sub_direct,
+        set_sub_schedule,
     },
     tun_process::{get_tun_process, set_tun_process},
     version::{get_version, upgrade},
@@ -94,6 +95,7 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/subs", delete(delete_sub))
         .route("/api/subs/refresh", post(refresh_subs))
         .route("/api/subs/schedule", put(set_sub_schedule))
+        .route("/api/subs/direct", put(set_sub_direct))
         .route("/api/nodes", get(get_nodes))
         .route("/api/nodes", post(add_node))
         .route("/api/nodes", put(update_node))
@@ -240,6 +242,105 @@ mod tests {
             assert!(!state.startup_cancelled.load(Ordering::SeqCst));
             assert!(state.sing_process.lock().await.is_none());
         }
+        let _ = tokio::fs::remove_file(&state.config_path).await;
+    }
+
+    #[tokio::test]
+    async fn direct_downloads_validate_persist_and_leave_an_unconcerned_core_alone() {
+        use crate::models::ProxyMode;
+        use std::sync::atomic::Ordering;
+        let state = crate::test_support::app_state(Config {
+            subs: vec!["https://example.com/sub".into()],
+            ..Default::default()
+        });
+        let app = crate::test_support::authenticated_router(state.clone()).await;
+        let put = |body| {
+            app.clone()
+                .oneshot(json_request("PUT", "/api/subs/direct", body))
+        };
+        for invalid in [
+            json!({}),
+            json!(null),
+            json!({"enabled":"true"}),
+            json!({"enabled":1}),
+        ] {
+            assert_eq!(
+                put(invalid).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert!(!state.config.read().await.sub_direct);
+
+        // A stopped core first, then one whose mode does not use the setting.
+        for mode in [ProxyMode::Global, ProxyMode::Pool] {
+            state.config.write().await.mode = mode;
+            let pid = match mode {
+                ProxyMode::Pool => Some(crate::test_support::fake_core(&state).await),
+                _ => None,
+            };
+            for enabled in [true, true, false] {
+                let response = put(json!({"enabled":enabled})).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let response = app
+                    .clone()
+                    .oneshot(empty_request("GET", "/api/status"))
+                    .await
+                    .unwrap();
+                let status = response_json(response).await;
+                assert_eq!(status["data"]["sub_direct"], enabled);
+                let yaml = tokio::fs::read_to_string(&state.config_path).await.unwrap();
+                assert_eq!(yaml.contains("sub_direct"), enabled);
+                let saved: Config = serde_yaml::from_str(&yaml).unwrap();
+                assert_eq!(saved.sub_direct, enabled);
+                assert_eq!(state.runtime_epoch.load(Ordering::SeqCst), 0);
+                let process = state.sing_process.lock().await;
+                assert_eq!(process.as_ref().map(|core| core.pid), pid);
+            }
+        }
+
+        // The same value does not restart a core that uses the setting.
+        state.config.write().await.mode = ProxyMode::Global;
+        let before = state.sing_process.lock().await.as_ref().unwrap().pid;
+        assert_eq!(
+            put(json!({"enabled":false})).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(state.runtime_epoch.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            state.sing_process.lock().await.as_ref().unwrap().pid,
+            before
+        );
+        let _ = tokio::fs::remove_file(&state.config_path).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_change_of_direct_downloads_keeps_the_setting_and_the_running_core() {
+        let _runtime_lock = crate::test_support::runtime_dir_lock().lock().await;
+        let _store_lock = crate::test_support::subscription_store_lock().lock().await;
+        // The only node is unusable, so that no configuration can be generated.
+        let state = crate::test_support::app_state(Config {
+            nodes: vec!["{invalid-json".into()],
+            ..Default::default()
+        });
+        let app = crate::test_support::authenticated_router(state.clone()).await;
+        let pid = crate::test_support::fake_core(&state).await;
+        state.sing_process.lock().await.as_mut().unwrap().sub_direct =
+            Some(crate::services::sub_direct::Inbound::for_test(6269, "old"));
+        let response = app
+            .oneshot(json_request(
+                "PUT",
+                "/api/subs/direct",
+                json!({"enabled":true}),
+            ))
+            .await
+            .unwrap();
+        assert!(!response.status().is_success());
+        assert!(!state.config.read().await.sub_direct);
+        let process = state.sing_process.lock().await;
+        let core = process.as_ref().unwrap();
+        assert_eq!(core.pid, pid);
+        assert!(core.sub_direct.is_some());
+        drop(process);
         let _ = tokio::fs::remove_file(&state.config_path).await;
     }
 

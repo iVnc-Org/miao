@@ -71,6 +71,7 @@ pub async fn set_child(state: &AppState, child: tokio::process::Child) -> u32 {
         firewall: None,
         routes: None,
         dns: None,
+        sub_direct: None,
         output: Arc::default(),
     });
     state

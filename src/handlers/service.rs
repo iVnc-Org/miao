@@ -191,6 +191,7 @@ pub(crate) async fn status_in(state: Arc<AppState>, home: &Path) -> Json<ApiResp
             runtime,
             node_health,
             sub_update,
+            sub_direct: config.sub_direct,
             pid,
             core_unresponsive_secs,
             core_restart,

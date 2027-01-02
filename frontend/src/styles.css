@@ -972,7 +972,7 @@ html[data-embed-mode='true'] .right-column {
 .right-column:has(> .scheduled-subs-card) {
     overflow-y: auto;
 }
-.right-column > .scheduled-subs-card {
+.right-column:has(> .scheduled-subs-card) > .panel-card {
     flex-shrink: 0;
 }
 .subscription-schedule {

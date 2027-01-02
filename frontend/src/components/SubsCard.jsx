@@ -6,6 +6,7 @@ import {
   Clock3,
   Database,
   Link2,
+  LoaderCircle,
   Plus,
   RefreshCw,
   Rss,
@@ -81,6 +82,28 @@ function ScheduleRow({ subUpdate, running, busy, onChange }) {
   )
 }
 
+function DirectRow({ enabled, saving, busy, onChange }) {
+  const { t } = useI18n()
+  return (
+    <div className="auto-switch-row">
+      <label className="field checkbox-field auto-switch-control">
+        <input
+          type="checkbox"
+          role="switch"
+          checked={Boolean(enabled)}
+          disabled={busy}
+          aria-busy={saving ? true : undefined}
+          aria-describedby="subscription-direct-help"
+          onChange={(event) => onChange(event.target.checked)}
+        />
+        <span>{t('subs.direct')}</span>
+        {saving && <LoaderCircle size={12} className="spin" aria-hidden="true" />}
+      </label>
+      <p className="auto-switch-help" id="subscription-direct-help">{t('subs.directHelp')}</p>
+    </div>
+  )
+}
+
 function subscriptionStatus(sub, t) {
   if (sub.error) {
     return { tone: sub.node_count > 0 ? 'warning' : 'error', icon: sub.node_count > 0 ? CircleAlert : CircleX, text: sub.error }
@@ -127,6 +150,7 @@ function formatDetail(detail, t) {
   if (fastopen) return t('subs.detailFastopen', { line: fastopen[1] })
   const skipped = detail.match(/^(\d+) ordinary or ambiguous HTTP\(S\) web links skipped$/)
   if (skipped) return t('subs.detailWebLinks', { count: skipped[1] })
+  if (detail === 'Downloaded directly from the provider without the proxy') return t('subs.detailDirect')
   return detail
 }
 
@@ -195,6 +219,8 @@ export function SubsCard({
   subUpdate,
   scheduleBusy,
   onScheduleChange,
+  subDirect,
+  onDirectChange,
 }) {
   const { t } = useI18n()
   const [addModalOpen, setAddModalOpen] = useState(false)
@@ -309,6 +335,14 @@ export function SubsCard({
           running={running}
           busy={busy || scheduleBusy}
           onChange={onScheduleChange}
+        />
+      )}
+      {hasLinks && (
+        <DirectRow
+          enabled={subDirect}
+          saving={loadingAction === 'subDirect'}
+          busy={busy || scheduleBusy}
+          onChange={onDirectChange}
         />
       )}
       {addModalOpen && (

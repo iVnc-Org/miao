@@ -390,6 +390,7 @@ pub(crate) async fn start_locked(
                 firewall: firewall.clone(),
                 routes: routes.clone(),
                 dns: None,
+                sub_direct: super::sub_direct::Inbound::of(&config),
                 output: output.clone(),
             });
             if let Some(routes) = &routes {

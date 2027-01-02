@@ -3003,6 +3003,7 @@ mod controller_tests {
             firewall: None,
             routes: None,
             dns: None,
+            sub_direct: None,
             output: Arc::new(crate::services::singbox::ChildOutput::default()),
         });
         state
