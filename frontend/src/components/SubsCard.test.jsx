@@ -189,6 +189,54 @@ describe('SubsCard', () => {
     expect(zh).toContain('…')
   })
 
+  it('offers direct downloads below the schedule and shows the busy state', () => {
+    const remote = [{ url: 'https://example.org/sub', state: 'ok', node_count: 1 }]
+    const onDirectChange = vi.fn()
+    const { rerender } = render(<SubsCard subs={remote} running subDirect={false} onDirectChange={onDirectChange} />)
+    const toggle = screen.getByRole('switch', { name: '允许直连服务商下载订阅' })
+    expect(screen.getAllByRole('switch')[1]).toBe(toggle)
+    expect(toggle).not.toBeChecked()
+    expect(toggle).toHaveAccessibleDescription('节点连不上服务商时，绕过代理直接下载。服务商和本地网络会看到你的真实 IP。切换会重启代理，连接短暂中断。')
+    fireEvent.click(toggle)
+    expect(onDirectChange).toHaveBeenLastCalledWith(true)
+    rerender(<SubsCard subs={remote} running={false} subDirect onDirectChange={onDirectChange} />)
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    expect(onDirectChange).toHaveBeenLastCalledWith(false)
+    rerender(<SubsCard subs={remote} subDirect loadingAction="subDirect" />)
+    expect(toggle).toBeDisabled()
+    expect(toggle).toHaveAttribute('aria-busy', 'true')
+    rerender(<SubsCard subs={remote} subDirect scheduleBusy />)
+    expect(toggle).toBeDisabled()
+    expect(toggle).not.toHaveAttribute('aria-busy')
+    rerender(<SubsCard subs={[{ url: 'content://a', local: true, state: 'ok', node_count: 1 }]} />)
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+  })
+
+  it('tells in English that a download was direct or that the direct attempt failed too', () => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, 'en')
+    render(<PrefsProvider><SubsCard subs={[
+      { url: 'https://a.example/sub', state: 'ok', node_count: 1, details: ['Downloaded directly from the provider without the proxy'] },
+      {
+        url: 'https://b.example/sub', state: 'expired', node_count: 2,
+        failure: { kind: 'node_dead', node: 'A', direct: { kind: 'access_denied', http_status: 403 } },
+      },
+    ]} /></PrefsProvider>)
+    expect(screen.getByRole('switch', { name: 'Allow direct subscription downloads' })).toBeVisible()
+    expect(screen.getByText('The download through the node did not succeed, so this was downloaded without the proxy.')).toBeInTheDocument()
+    expect(screen.getByText(/node "A" is not responding/)).toHaveTextContent(
+      '; the direct attempt also failed: The provider denied access (HTTP 403); the link may have expired; still using 2 nodes'
+    )
+  })
+
+  it('adds the direct reason without a node name in Chinese', () => {
+    const zh = (key, vars) => translate('zh', key, vars)
+    expect(zh('subs.detailDirect')).toBe('经过节点下载没有成功，本次绕过代理直接下载。')
+    expect(subFailureText({ kind: 'connect', node: 'A', direct: { kind: 'timeout' } }, zh)).toBe(
+      '通过节点「A」连接不到订阅服务器，可换一个节点再刷新；直连也失败：订阅服务器没有及时答复'
+    )
+  })
+
   it('builds refresh toasts from structured data', () => {
     const zh = (key, vars) => translate('zh', key, vars)
     expect(refreshToast({ failed: [], total: 1, nodes_changed: false }, zh, 2)).toEqual({

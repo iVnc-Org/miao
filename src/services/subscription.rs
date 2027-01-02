@@ -301,6 +301,21 @@ pub async fn fetch_sub_structured(
     Ok(result)
 }
 
+pub async fn fetch_sub_within(
+    link: &str,
+    client: &reqwest::Client,
+    timeout: std::time::Duration,
+) -> Result<FetchResult, SubFetchFailure> {
+    tokio::time::timeout(timeout, fetch_sub_structured(link, client))
+        .await
+        .unwrap_or_else(|_| {
+            Err(SubFetchFailure::new(
+                SubFailureKind::Timeout,
+                "subscription request timed out",
+            ))
+        })
+}
+
 async fn read_subscription_text(
     link: &str,
     client: &reqwest::Client,

@@ -1,6 +1,6 @@
 use axum::{extract::State, http::StatusCode, response::Json};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 use crate::handlers::restoring_proxy_suffix;
 use crate::models::{
@@ -15,7 +15,9 @@ use crate::services::{
         persist_subscription_change_without_runtime, refresh_subscriptions_runtime, save_config_to,
         sing_box_pid, SubFetchPolicy,
     },
+    openwrt_dns,
     proxy::load_last_proxy,
+    routing::{self, RuntimePhase},
     runtime,
     singbox::sing_box_is_running,
     sub_nodes::{
@@ -100,6 +102,131 @@ pub async fn set_sub_schedule(
     Ok(success_no_data("Subscription schedule saved"))
 }
 
+#[derive(serde::Deserialize)]
+pub struct SubDirectRequest {
+    enabled: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct SubDirectChange {
+    /// Saved, but only the next start of the core puts it into effect.
+    next_start: bool,
+}
+
+pub async fn set_sub_direct(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<SubDirectRequest>, axum::extract::rejection::JsonRejection>,
+) -> HandlerResult<SubDirectChange> {
+    let Json(SubDirectRequest { enabled }) = body.map_err(|_| {
+        status_error(
+            StatusCode::BAD_REQUEST,
+            "Expected enabled to be true or false",
+        )
+    })?;
+    change_sub_direct(&state, enabled, openwrt_dns::backend_answers()).await
+}
+
+async fn change_sub_direct(
+    state: &Arc<AppState>,
+    enabled: bool,
+    dns_answers: impl std::future::Future<Output = bool>,
+) -> HandlerResult<SubDirectChange> {
+    let conflict = |error| status_error(StatusCode::CONFLICT, error);
+    // Running refreshes notice this before the restart is done. A failed change lifts it again.
+    let _off = (!enabled).then(|| state.sub_direct_off.hold());
+    let restarts_core = {
+        let config = state.config.read().await;
+        config.sub_direct != enabled && config.proxies_subscriptions()
+    };
+    let ready = state
+        .runtime_status
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .phase
+        == RuntimePhase::Ready;
+    if restarts_core && !ready {
+        // A start that is still in progress is waited for, not cancelled.
+        drop(state.config_update.lock().await);
+    }
+
+    // With the system DNS taken over, a start fails while the node does not answer, and so would
+    // the rollback. This is asked first and without a lock, so that the core can be left alone.
+    let mut superseded = None;
+    let mut unanswered = None;
+    if restarts_core {
+        let epoch = state.runtime_epoch.load(Ordering::SeqCst);
+        if let Some(pid) = dns_core_pid(state).await {
+            let answers = routing::cancellable(state, epoch, async { Ok(dns_answers.await) })
+                .await
+                .map_err(conflict)?;
+            unanswered = (!answers).then_some(pid);
+            if !answers || !ready {
+                superseded = Some(epoch);
+            } else {
+                // Anything the user did during the probe is newer than this change.
+                superseded = Some(routing::supersede_if_current(state, epoch).map_err(conflict)?);
+            }
+        } else if ready {
+            superseded = Some(routing::supersede(state));
+        }
+    }
+
+    let _config_update = state.config_update.lock().await;
+    let epoch = match superseded {
+        Some(epoch) => {
+            routing::check_current(state, epoch).map_err(conflict)?;
+            epoch
+        }
+        None => state.runtime_epoch.load(Ordering::SeqCst),
+    };
+    let old_config = state.config.read().await.clone();
+    if old_config.sub_direct == enabled {
+        return Ok(success_no_data("Direct subscription downloads unchanged"));
+    }
+    let mut new_config = old_config.clone();
+    new_config.sub_direct = enabled;
+    let keep_core = unanswered.is_some() && dns_core_pid(state).await == unanswered;
+    if keep_core || !new_config.proxies_subscriptions() || !sing_box_is_running(state).await {
+        save_config_to(&state.config_path, &new_config)
+            .await
+            .map_err(|error| status_error(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+        *state.config.write().await = new_config;
+        let process = state.sing_process.lock().await;
+        let has_inbound = process
+            .as_ref()
+            .is_some_and(|core| core.sub_direct.is_some());
+        if keep_core && enabled && !has_inbound {
+            return Ok(success(
+                "Direct subscription downloads saved; it takes effect the next time the proxy starts, because the current node does not answer",
+                SubDirectChange { next_start: true },
+            ));
+        }
+        return Ok(success_no_data("Direct subscription downloads saved"));
+    }
+    apply_persistent_config_change_with_epoch(
+        state,
+        &old_config,
+        &new_config,
+        true,
+        SubFetchPolicy::CacheOnly,
+        epoch,
+    )
+    .await
+    .map_err(|error| status_error(apply_error_status(&error), error))?;
+    Ok(success_no_data(
+        "Direct subscription downloads saved and sing-box restarted",
+    ))
+}
+
+/// The core that currently answers the system's DNS queries on OpenWrt.
+async fn dns_core_pid(state: &AppState) -> Option<u32> {
+    let process = state.sing_process.lock().await;
+    process
+        .as_ref()
+        .filter(|core| core.dns.is_some())
+        .map(|core| core.pid)
+}
+
 pub async fn get_subs(State(state): State<Arc<AppState>>) -> Json<ApiResponse<Vec<SubStatus>>> {
     let config = state.config.read().await;
     let status_map = state.sub_status.lock().await;
@@ -132,6 +259,18 @@ fn with_http_status(text: &'static str, status: Option<u16>) -> String {
 }
 
 fn sub_failure_message(failure: &SubFailure) -> String {
+    let mut message = failure_reason(failure);
+    if let Some(direct) = &failure.direct {
+        let reason = failure_reason(&SubFailure {
+            http_status: direct.http_status,
+            ..SubFailure::new(direct.kind)
+        });
+        message.push_str(&format!("；直连也失败：{reason}"));
+    }
+    message
+}
+
+fn failure_reason(failure: &SubFailure) -> String {
     match failure.kind {
         SubFailureKind::LinkGone => with_http_status(
             "服务商答复链接不存在（HTTP {status}），请换新的订阅链接",
@@ -808,6 +947,7 @@ pub async fn refresh_subs(State(state): State<Arc<AppState>>) -> HandlerResult<R
 
 #[cfg(test)]
 mod tests {
+    use super::{Ordering, RuntimePhase};
     use std::sync::Arc;
 
     use axum::{extract::State, response::Json};
@@ -1428,6 +1568,104 @@ mod tests {
         );
     }
 
+    /// A ready core with the system DNS taken over. Generating a configuration fails, because its
+    /// only node is unusable: an attempted restart shows as an error and never starts anything.
+    async fn dns_core(sub_direct: bool) -> std::sync::Arc<crate::state::AppState> {
+        let state = crate::test_support::app_state(crate::models::Config {
+            nodes: vec!["{invalid-json".into()],
+            sub_direct,
+            ..Default::default()
+        });
+        crate::test_support::fake_core(&state).await;
+        state.sing_process.lock().await.as_mut().unwrap().dns =
+            Some(crate::services::openwrt_dns::DnsLease::for_test());
+        state
+    }
+
+    async fn assert_core_untouched(state: &crate::state::AppState, pid: u32, epoch: u64) {
+        let mut process = state.sing_process.lock().await;
+        let core = process.as_mut().unwrap();
+        assert_eq!(core.pid, pid);
+        assert!(core.child.try_wait().unwrap().is_none());
+        assert!(core.dns.is_some());
+        assert_eq!(state.runtime_epoch.load(Ordering::SeqCst), epoch);
+        assert!(!state.startup_cancelled.load(Ordering::SeqCst));
+        assert!(state.runtime_status.lock().unwrap().phase == RuntimePhase::Ready);
+    }
+
+    #[tokio::test]
+    async fn direct_downloads_leave_a_core_alone_whose_restart_would_fail() {
+        for (enabled, has_inbound, next_start) in [
+            (true, false, true),
+            // Switched off and on again while the node is dead: the inbound is still there.
+            (true, true, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let state = dns_core(!enabled).await;
+            let pid = super::dns_core_pid(&state).await.unwrap();
+            if has_inbound {
+                state.sing_process.lock().await.as_mut().unwrap().sub_direct =
+                    Some(crate::services::sub_direct::Inbound::for_test(1, "old"));
+            }
+            let answer = super::change_sub_direct(&state, enabled, async {
+                assert!(state.config_update.try_lock().is_ok());
+                false
+            })
+            .await
+            .ok()
+            .unwrap()
+            .0;
+            assert!(answer.success);
+            assert_eq!(answer.message.contains("the next time"), next_start);
+            assert_eq!(answer.data.is_some_and(|data| data.next_start), next_start);
+            assert_core_untouched(&state, pid, 0).await;
+            assert_eq!(state.config.read().await.sub_direct, enabled);
+            let yaml = tokio::fs::read_to_string(&state.config_path).await.unwrap();
+            let saved: crate::models::Config = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(saved.sub_direct, enabled);
+            let _ = tokio::fs::remove_file(&state.config_path).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_downloads_restart_the_core_when_its_dns_answers_or_is_not_needed() {
+        let _runtime_lock = crate::test_support::runtime_dir_lock().lock().await;
+        let _store_lock = crate::test_support::subscription_store_lock().lock().await;
+        for openwrt in [true, false] {
+            let state = dns_core(false).await;
+            if !openwrt {
+                state.sing_process.lock().await.as_mut().unwrap().dns = None;
+            }
+            let mut probed = false;
+            let result = super::change_sub_direct(&state, true, async {
+                probed = true;
+                true
+            })
+            .await;
+            assert_eq!(probed, openwrt);
+            assert!(result.is_err(), "the restart must have been attempted");
+            assert_eq!(state.runtime_epoch.load(Ordering::SeqCst), 1);
+            let _ = tokio::fs::remove_file(&state.config_path).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_downloads_give_way_to_an_action_started_during_the_dns_check() {
+        for answers in [true, false] {
+            let state = dns_core(false).await;
+            let pid = super::dns_core_pid(&state).await.unwrap();
+            let result = super::change_sub_direct(&state, true, async {
+                state.runtime_epoch.fetch_add(1, Ordering::SeqCst);
+                answers
+            })
+            .await;
+            assert_eq!(result.err().unwrap().0, axum::http::StatusCode::CONFLICT);
+            assert!(!state.config.read().await.sub_direct);
+            assert_core_untouched(&state, pid, 1).await;
+        }
+    }
+
     #[test]
     fn failure_messages_match_panel_text_and_omit_missing_status() {
         let redirect = crate::models::SubFailure::new(crate::models::SubFailureKind::ProviderError);
@@ -1441,6 +1679,27 @@ mod tests {
             "服务商拒绝访问，链接可能已过期"
         );
         assert!(!super::sub_failure_message(&denied).contains("HTTP"));
+
+        let old = r#"{"kind":"access_denied","http_status":403}"#;
+        let mut failure: crate::models::SubFailure = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&failure).unwrap(), old);
+        failure.direct = Some(crate::models::DirectFailure {
+            kind: crate::models::SubFailureKind::ProviderError,
+            http_status: Some(503),
+        });
+        assert_eq!(
+            super::sub_failure_message(&failure),
+            "服务商拒绝访问（HTTP 403），链接可能已过期；直连也失败：服务商服务器出错（HTTP 503），请稍后再刷新"
+        );
+        let stored = serde_json::to_value(&failure).unwrap();
+        assert_eq!(
+            stored["direct"],
+            serde_json::json!({"kind":"provider_error","http_status":503})
+        );
+        assert_eq!(
+            serde_json::from_value::<crate::models::SubFailure>(stored).unwrap(),
+            failure
+        );
     }
 
     #[test]

@@ -46,7 +46,7 @@ struct Credentials {
 pub fn auth_path(config: &Path) -> PathBuf {
     config.with_extension("auth.json")
 }
-fn random() -> AppResult<String> {
+pub(crate) fn random() -> AppResult<String> {
     let mut bytes = [0u8; 32];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(hex::encode(bytes))
@@ -998,6 +998,7 @@ mod tests {
             ("GET", "/api/nodes"),
             ("GET", "/api/subs"),
             ("PUT", "/api/subs/schedule"),
+            ("PUT", "/api/subs/direct"),
             ("GET", "/api/share/endpoints"),
             ("POST", "/api/upgrade"),
             ("GET", "/api/upgrade"),

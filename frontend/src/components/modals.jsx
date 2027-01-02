@@ -733,8 +733,23 @@ function connectionSourceIP(connection) {
   return connection.metadata?.sourceIP || 'inner'
 }
 
+// The rules list every program a second time as "name (deleted)", for files replaced while
+// running. Entries are separated by spaces, which a path can contain as well.
+function ruleText(rule) {
+  const parts = rule.split(' (deleted)')
+  const last = parts.pop()
+  return parts.map((part) => {
+    for (let at = part.lastIndexOf(' '); at > 0; at = part.lastIndexOf(' ', at - 1)) {
+      const entry = part.slice(at + 1)
+      const before = part.slice(0, at)
+      if (before.endsWith(`[${entry}`) || before.endsWith(` ${entry}`)) return before
+    }
+    return `${part} (deleted)`
+  }).join('') + last
+}
+
 function connectionRule(connection) {
-  const rule = connection.rule || '-'
+  const rule = ruleText(connection.rule || '-')
   return connection.rulePayload ? `${rule} : ${connection.rulePayload}` : rule
 }
 
@@ -742,7 +757,7 @@ function connectionOutbound(connection) {
   if (Array.isArray(connection.chains) && connection.chains.length > 0) {
     return connection.chains[0]
   }
-  return connection.rule || 'direct'
+  return ruleText(connection.rule || 'direct')
 }
 
 function connectionSearchText(connection) {

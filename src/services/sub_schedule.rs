@@ -694,6 +694,7 @@ mod tests {
             firewall: None,
             routes: None,
             dns: None,
+            sub_direct: None,
             output: Arc::default(),
         });
         state
@@ -802,6 +803,31 @@ mod tests {
             );
             assert_eq!(prepared.store.subs["b"], store.subs["b"]);
         }
+        // The cached details stay, but how this download was made must be current.
+        let note = super::super::sub_direct::NOTE;
+        let mut direct = answer(renamed.clone());
+        direct.notes.push(note.into());
+        let prepared = merge_subscription_results(
+            &config,
+            &state,
+            store.clone(),
+            vec![("a".into(), Ok(direct))],
+            RefreshKind::Scheduled,
+        )
+        .await;
+        assert_eq!(
+            prepared.store.subs["a"].parse_details,
+            ["cached details", note]
+        );
+        let prepared = merge_subscription_results(
+            &config,
+            &state,
+            prepared.store,
+            vec![("a".into(), Ok(answer(renamed.clone())))],
+            RefreshKind::Scheduled,
+        )
+        .await;
+        assert_eq!(prepared.store.subs["a"].parse_details, ["cached details"]);
         let prepared = merge_subscription_results(
             &config,
             &state,

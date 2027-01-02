@@ -576,6 +576,20 @@ export default function App() {
     }
   }, [apiCall, fetchStatus, showToast, t])
 
+  const handleSubDirect = useCallback(async (enabled) => {
+    try {
+      const response = await apiCall('subs/direct', {
+        method: 'PUT',
+        body: JSON.stringify({ enabled }),
+      }, 'subDirect')
+      if (response.data?.next_start) showToast(t('subs.directNextStart'), 'info')
+      await Promise.all([fetchStatus(), refreshProxyViews()])
+    } catch (error) {
+      showToast(t('subs.directSaveFailed', { reason: error.message }), 'error')
+      await fetchStatus()
+    }
+  }, [apiCall, fetchStatus, refreshProxyViews, showToast, t])
+
   const handleSaveNode = useCallback(async () => {
     const isSimpleProxy = nodeType === 'socks' || nodeType === 'http'
     const requiresPassword = ['hysteria2', 'anytls', 'ss', 'trojan', 'tuic'].includes(nodeType)
@@ -915,6 +929,8 @@ export default function App() {
               subUpdate={status.sub_update}
               scheduleBusy={upgrading || vps.jobs.some((job) => job.active)}
               onScheduleChange={handleSubSchedule}
+              subDirect={status.sub_direct}
+              onDirectChange={handleSubDirect}
             />
 
             <PoolCard

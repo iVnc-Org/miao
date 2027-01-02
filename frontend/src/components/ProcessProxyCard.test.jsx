@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ProcessProxyCard } from './ProcessProxyCard.jsx'
+import { LOCALE_STORAGE_KEY, PrefsProvider } from '../i18n.jsx'
 
 const field = () => screen.getByLabelText('进程/命令名')
 const click = (name) => fireEvent.click(screen.getByRole('button', { name }))
@@ -137,21 +138,43 @@ describe('program names', () => {
     expect(within(git.closest('li')).queryByRole('button')).toBeNull()
   })
 
-  it('explains launchers, replaced files, idle and unknown names without offering changes', async () => {
+  it('explains launchers, idle and unknown names without offering changes', async () => {
     const diagnoses = [
       { name: 'google-chrome', state: 'script' },
-      { name: 'chrome', state: 'replaced' },
       { name: 'ssh', state: 'idle' },
       { name: 'absent', state: 'unknown' },
     ]
     fetch.mockResolvedValueOnce(result(diagnoses))
     renderProcessProxyCard({ config: { match: { names: diagnoses.map((item) => item.name) } } })
     expect(await screen.findByText(/google-chrome 是启动脚本/)).toBeVisible()
-    expect(screen.getByText(/程序文件已更新，重新打开 chrome 后生效/)).toBeVisible()
     expect(screen.getByText(/ssh：还没有看到它联网/)).toBeVisible()
     expect(screen.getByText(/absent：没有找到这个程序/)).toBeVisible()
     expect(within(screen.getAllByRole('list')[0]).queryByRole('button')).toBeNull()
     expect(screen.getByText('程序联网后会出现在这里。')).toBeVisible()
+  })
+
+  it.each([
+    ['zh', '程序文件已更新，仍按名单处理；重新打开 chrome 后使用新版本'],
+    ['en', 'The program file was updated. The rule still applies; restart chrome to use the new version.'],
+  ])('says in %s that a replaced file keeps its rule, as information and only for listed names', async (locale, text) => {
+    localStorage.setItem(LOCALE_STORAGE_KEY, locale)
+    try {
+      const replaced = (name) => ({ ...program(name), path: `/opt/${name} (deleted)`, replaced: true })
+      fetch.mockResolvedValueOnce(result([{ name: 'chrome', state: 'replaced' }], [replaced('chrome'), replaced('by-regex')]))
+      render(
+        <PrefsProvider>
+          <ProcessProxyCard proxyMode="process" config={{ match: { names: ['chrome'], path_regex: ['by-regex$'] } }} />
+        </PrefsProvider>
+      )
+      const check = (await screen.findByText(text)).closest('li')
+      expect(check).not.toHaveClass('warning')
+      expect(check.querySelector('.lucide-info')).toBeVisible()
+      expect(check.closest('ul').children).toHaveLength(1)
+      expect(screen.getByText('chrome', { selector: 'li strong' })).toBeVisible()
+      expect(screen.getByText('by-regex', { selector: 'li strong' })).toBeVisible()
+    } finally {
+      localStorage.removeItem(LOCALE_STORAGE_KEY)
+    }
   })
 
   it('marks only contradictory exits and keeps both counts and the seen-only state', async () => {

@@ -1127,6 +1127,14 @@ async fn remove_guard(root: &Path, journal: &Ownership) -> AppResult<()> {
 }
 
 impl DnsLease {
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self {
+            root: std::env::temp_dir().join("miao-test-dns-lease"),
+            token: "test".into(),
+        }
+    }
+
     pub async fn diagnostic(&self) -> DnsStatus {
         match read_journal(&self.root).await {
             Ok(Some(journal)) if journal.token == self.token => {
@@ -1463,6 +1471,10 @@ pub async fn run_guard(root: PathBuf, token: String) -> AppResult<()> {
 }
 
 fn dns_query() -> (u16, Vec<u8>) {
+    dns_query_for(b"\x07example\x03com\0")
+}
+
+fn dns_query_for(name: &[u8]) -> (u16, Vec<u8>) {
     let id = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1472,7 +1484,8 @@ fn dns_query() -> (u16, Vec<u8>) {
     data[..2].copy_from_slice(&id.to_be_bytes());
     data[2] = 1;
     data[5] = 1;
-    data.extend_from_slice(b"\x07example\x03com\0\0\x01\0\x01");
+    data.extend_from_slice(name);
+    data.extend_from_slice(b"\0\x01\0\x01");
     (id, data)
 }
 
@@ -1499,11 +1512,12 @@ fn skip_name(bytes: &[u8], mut at: usize) -> Option<usize> {
 }
 
 fn parse_answer(bytes: &[u8], id: u16) -> Option<BTreeSet<Ipv4Addr>> {
-    if bytes.len() < 12
-        || bytes[..2] != id.to_be_bytes()
-        || bytes[2] & 0xfa != 0x80
-        || bytes[3] & 0xf != 0
-    {
+    let (rcode, addresses) = parse_response(bytes, id)?;
+    (rcode == 0 && !addresses.is_empty()).then_some(addresses)
+}
+
+fn parse_response(bytes: &[u8], id: u16) -> Option<(u8, BTreeSet<Ipv4Addr>)> {
+    if bytes.len() < 12 || bytes[..2] != id.to_be_bytes() || bytes[2] & 0xfa != 0x80 {
         return None;
     }
     let questions = u16::from_be_bytes([bytes[4], bytes[5]]);
@@ -1530,16 +1544,25 @@ fn parse_answer(bytes: &[u8], id: u16) -> Option<BTreeSet<Ipv4Addr>> {
         }
         at += count;
     }
-    (!addresses.is_empty()).then_some(addresses)
+    Some((bytes[3] & 0xf, addresses))
 }
 
 pub async fn probe(address: SocketAddr, tcp: bool) -> AppResult<BTreeSet<Ipv4Addr>> {
     let (id, query) = dns_query();
+    exchange(address, tcp, &query, |bytes| parse_answer(bytes, id)).await
+}
+
+async fn exchange<T>(
+    address: SocketAddr,
+    tcp: bool,
+    query: &[u8],
+    parse: impl Fn(&[u8]) -> Option<T>,
+) -> AppResult<T> {
     let work = async {
         let bytes = if tcp {
             let mut stream = tokio::net::TcpStream::connect(address).await?;
             stream.write_u16(query.len() as u16).await?;
-            stream.write_all(&query).await?;
+            stream.write_all(query).await?;
             let length = stream.read_u16().await? as usize;
             if length > 4096 {
                 return Err(std::io::Error::other("DNS response exceeds limit"));
@@ -1555,14 +1578,13 @@ pub async fn probe(address: SocketAddr, tcp: bool) -> AppResult<BTreeSet<Ipv4Add
             };
             let socket = tokio::net::UdpSocket::bind(bind).await?;
             socket.connect(address).await?;
-            socket.send(&query).await?;
+            socket.send(query).await?;
             let mut bytes = vec![0u8; 4096];
             let count = socket.recv(&mut bytes).await?;
             bytes.truncate(count);
             bytes
         };
-        parse_answer(&bytes, id)
-            .ok_or_else(|| std::io::Error::other("invalid or unsuccessful DNS response"))
+        parse(&bytes).ok_or_else(|| std::io::Error::other("invalid or unsuccessful DNS response"))
     };
     tokio::time::timeout(Duration::from_secs(5), work)
         .await
@@ -1580,14 +1602,46 @@ pub async fn probe(address: SocketAddr, tcp: bool) -> AppResult<BTreeSet<Ipv4Add
         })
 }
 
+/// Whether the running core still reaches a DNS server through its node.
+pub async fn backend_answers() -> bool {
+    resolves_through_node((Ipv4Addr::LOCALHOST, DNS_PORT).into())
+        .await
+        .is_ok()
+}
+
+async fn resolves_through_node(address: SocketAddr) -> AppResult<()> {
+    retry_once(|| async move {
+        // The core caches answers, also for the name that `activate` asks for. Only a name that
+        // was never asked before shows that the node works now.
+        let token = crate::auth::random()?;
+        let label = &token.as_bytes()[..32];
+        let name = [b"\x20", label, b"\x07example\x03com\0"].concat();
+        let (id, query) = dns_query_for(&name);
+        exchange(address, true, &query, |bytes| {
+            let (rcode, _) = parse_response(bytes, id)?;
+            let question = bytes.get(12..query.len())?;
+            // The missing name (NXDOMAIN) is an answer from beyond the node as well.
+            (matches!(rcode, 0 | 3) && question.eq_ignore_ascii_case(&query[12..])).then_some(())
+        })
+        .await
+    })
+    .await
+}
+
 async fn probe_backend(address: SocketAddr) -> AppResult<BTreeSet<Ipv4Addr>> {
     // A cold overlay connection may close or time out its first DNS exchange.
     // Retry once while still cancellable and before changing the system DNS.
-    match probe(address, true).await {
+    retry_once(|| probe(address, true)).await
+}
+
+async fn retry_once<T, F: std::future::Future<Output = AppResult<T>>>(
+    attempt: impl Fn() -> F,
+) -> AppResult<T> {
+    match attempt().await {
         Ok(answer) => Ok(answer),
         Err(_) => {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            probe(address, true).await
+            attempt().await
         }
     }
 }
@@ -1639,6 +1693,78 @@ mod tests {
         server.await.unwrap();
     }
 
+    type Reply = fn(&mut Vec<u8>);
+
+    /// Answers one query per entry by changing the echoed query; `None` closes the connection.
+    /// Returns whether the check succeeded and the names it asked for.
+    async fn check_running_backend(replies: Vec<Option<Reply>>) -> (bool, Vec<Vec<u8>>) {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut names = Vec::new();
+            for reply in replies {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let length = client.read_u16().await.unwrap() as usize;
+                let mut message = vec![0; length];
+                client.read_exact(&mut message).await.unwrap();
+                names.push(message[12..].to_vec());
+                let Some(reply) = reply else { continue };
+                message[2] = 0x81;
+                message[3] = 0x80;
+                reply(&mut message);
+                client.write_u16(message.len() as u16).await.unwrap();
+                client.write_all(&message).await.unwrap();
+            }
+            names
+        });
+        let answered = resolves_through_node(address).await.is_ok();
+        (answered, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn running_backend_check_asks_a_new_name_every_time() {
+        let (answered, names) = check_running_backend(vec![None, Some(|_| {})]).await;
+        assert!(answered);
+        assert_ne!(names[0], names[1]);
+        for name in names {
+            assert_eq!(name[0], 32);
+            assert!(name[1..33].iter().all(u8::is_ascii_hexdigit));
+            assert_eq!(&name[33..], b"\x07example\x03com\0\0\x01\0\x01");
+        }
+    }
+
+    #[tokio::test]
+    async fn running_backend_check_accepts_only_answers_from_beyond_the_node() {
+        let accepted: [Reply; 3] = [
+            |_| {},
+            |message| message[3] |= 3,
+            |message| {
+                message[7] = 1;
+                message
+                    .extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 203, 0, 113, 10]);
+            },
+        ];
+        for reply in accepted {
+            assert!(check_running_backend(vec![Some(reply)]).await.0);
+        }
+        let refused: [Option<Reply>; 6] = [
+            None,
+            Some(|message| message[3] |= 2),
+            Some(|message| message[3] |= 5),
+            Some(|message| message[0] ^= 1),
+            // Another question, and a record that is announced but missing.
+            Some(|message| message[13] = b'x'),
+            Some(|message| message[7] = 1),
+        ];
+        for reply in refused {
+            let (answered, names) = check_running_backend(vec![reply, reply]).await;
+            assert!(!answered);
+            assert_eq!(names.len(), 2);
+        }
+    }
+
     #[test]
     fn dns_probe_rejects_truncated_foreign_and_compression_loop_answers() {
         let (id, query) = dns_query();
@@ -1661,6 +1787,9 @@ mod tests {
         assert!(parse_answer(&invalid, id).is_none());
         let mut invalid = answer.clone();
         invalid[offset + 1] = offset as u8;
+        assert!(parse_answer(&invalid, id).is_none());
+        let mut invalid = answer.clone();
+        invalid[3] |= 3;
         assert!(parse_answer(&invalid, id).is_none());
         let mut invalid = answer;
         invalid[offset + 1] = 255;
